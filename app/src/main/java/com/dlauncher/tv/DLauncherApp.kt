@@ -1,0 +1,50 @@
+package com.dlauncher.tv
+
+import android.app.Application
+import com.dlauncher.tv.adb.AdbCommands
+import com.dlauncher.tv.adb.AdbManager
+import com.dlauncher.tv.data.AppRepository
+import com.dlauncher.tv.data.PreferencesStore
+import com.dlauncher.tv.server.CompanionEventBus
+import com.dlauncher.tv.util.SystemMonitor
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+
+class DLauncherApp : Application() {
+
+    val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    lateinit var preferencesStore: PreferencesStore
+        private set
+
+    lateinit var adbManager: AdbManager
+        private set
+
+    lateinit var adbCommands: AdbCommands
+        private set
+
+    lateinit var appRepository: AppRepository
+        private set
+
+    lateinit var systemMonitor: SystemMonitor
+        private set
+
+    val companionEventBus = CompanionEventBus()
+
+    override fun onCreate() {
+        super.onCreate()
+        preferencesStore = PreferencesStore(this)
+        adbManager = AdbManager(this, appScope)
+        adbCommands = AdbCommands(this, adbManager, preferencesStore)
+        appRepository = AppRepository(this, preferencesStore)
+        systemMonitor = SystemMonitor(this, appScope)
+
+        // Attempt background ADB handshake immediately on launch without blocking UI.
+        appScope.launch(Dispatchers.IO) {
+            adbManager.startAutoReconnect()
+            appRepository.refreshApps()
+        }
+    }
+}

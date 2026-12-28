@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="oled_bg">#FF07090D</color>
+    <color name="glass_card">#FF141923</color>
+    <color name="electric_blue">#FF2E7DFF</color>
+    <color name="electric_blue_dark">#FF1A56C4</color>
+    <color name="text_primary">#FFFFFFFF</color>
+    <color name="text_secondary">#FF94A3B8</color>
+</resources>

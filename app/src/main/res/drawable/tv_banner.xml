@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp"
+    android:height="180dp"
+    android:viewportWidth="320"
+    android:viewportHeight="180">
+    <!-- OLED base -->
+    <path
+        android:fillColor="#FF07090D"
+        android:pathData="M0,0h320v180h-320z" />
+    <!-- Subtle ambient electric blue glow -->
+    <path
+        android:fillColor="#1A2E7DFF"
+        android:pathData="M110,-20 C210,-20 260,30 260,90 C260,150 210,200 110,200 C10,200 -40,150 -40,90 C-40,30 10,-20 110,-20 Z" />
+    <!-- Border frame -->
+    <path
+        android:strokeColor="#332E7DFF"
+        android:strokeWidth="2"
+        android:pathData="M8,8 L312,8 L312,172 L8,172 Z" />
+    <!-- Emblem D mark -->
+    <path
+        android:fillColor="#FF141923"
+        android:strokeColor="#FF2E7DFF"
+        android:strokeWidth="4"
+        android:pathData="M62,48 L96,48 C118,48 130,64 130,90 C130,116 118,132 96,132 L62,132 Z" />
+    <path
+        android:fillColor="#FF07090D"
+        android:pathData="M77,64 L94,64 C106,64 113,74 113,90 C113,106 106,116 94,116 L77,116 Z" />
+    <path
+        android:fillColor="#FF2E7DFF"
+        android:pathData="M84,76 L104,90 L84,104 Z" />
+    <!-- Minimalist wordmark bars representing Launcher UI -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M154,68 L254,68 C257,68 259,70 259,73 C259,76 257,78 254,78 L154,78 Z" />
+    <path
+        android:fillColor="#FF94A3B8"
+        android:pathData="M154,90 L226,90 C229,90 231,92 231,95 C231,98 229,100 226,100 L154,100 Z" />
+    <path
+        android:fillColor="#FF2E7DFF"
+        android:pathData="M154,112 L192,112 C195,112 197,114 197,117 C197,120 195,122 192,122 L154,122 Z" />
+    <path
+        android:fillColor="#FF1E293B"
+        android:pathData="M206,112 L240,112 C243,112 245,114 245,117 C245,120 243,122 240,122 L206,122 Z" />
+</vector>

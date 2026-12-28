@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">D Launcher</string>
+    <string name="companion_channel_name">QR Companion Server</string>
+    <string name="companion_channel_desc">Keeps the local Wi-Fi phone remote running on port 8080</string>
+    <string name="companion_notif_title">D Launcher Companion Active</string>
+</resources>

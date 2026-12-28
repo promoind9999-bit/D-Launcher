@@ -1,0 +1,223 @@
+package com.dlauncher.tv.data
+
+import android.content.Context
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.io.File
+import java.util.Calendar
+import java.util.UUID
+
+class PreferencesStore(context: Context) {
+
+    private val json = Json {
+        prettyPrint = true
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+        coerceInputValues = true
+    }
+
+    private val settingsFile = File(context.filesDir, "dlauncher_settings.json")
+    private val lock = Any()
+
+    private val _settings = MutableStateFlow(loadInitial())
+    val settings: StateFlow<LauncherSettings> = _settings.asStateFlow()
+
+    private fun loadInitial(): LauncherSettings {
+        return try {
+            if (settingsFile.exists()) {
+                val raw = settingsFile.readText()
+                if (raw.isNotBlank()) {
+                    json.decodeFromString<LauncherSettings>(raw)
+                } else {
+                    LauncherSettings()
+                }
+            } else {
+                LauncherSettings()
+            }
+        } catch (_: Exception) {
+            LauncherSettings()
+        }
+    }
+
+    private fun persist(value: LauncherSettings) {
+        try {
+            settingsFile.parentFile?.mkdirs()
+            val temp = File(settingsFile.parentFile, "${settingsFile.name}.tmp")
+            temp.writeText(json.encodeToString(value))
+            temp.renameTo(settingsFile)
+        } catch (_: Exception) {
+        }
+    }
+
+    fun update(transform: (LauncherSettings) -> LauncherSettings) {
+        synchronized(lock) {
+            val next = transform(_settings.value)
+            _settings.value = next
+            persist(next)
+        }
+    }
+
+    fun effectiveMode(current: LauncherSettings = _settings.value): LauncherMode {
+        if (!current.autoNightEnabled || current.launcherMode == LauncherMode.GAMING) {
+            return current.launcherMode
+        }
+        val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        val start = current.autoNightStartHour
+        val end = current.autoNightEndHour
+        val isNight = if (start > end) {
+            hour >= start || hour < end
+        } else {
+            hour in start until end
+        }
+        return if (isNight) LauncherMode.NIGHT else LauncherMode.DAY
+    }
+
+    fun toggleDockPin(packageName: String) {
+        update { s ->
+            val next = s.pinnedDockPackages.toMutableList()
+            if (packageName in next) next.remove(packageName) else next.add(packageName)
+            s.copy(pinnedDockPackages = next)
+        }
+    }
+
+    fun toggleFavorite(packageName: String) {
+        update { s ->
+            val next = s.favoritePackages.toMutableList()
+            if (packageName in next) next.remove(packageName) else next.add(packageName)
+            s.copy(favoritePackages = next)
+        }
+    }
+
+    fun toggleHidden(packageName: String) {
+        update { s ->
+            val next = s.hiddenPackages.toMutableList()
+            if (packageName in next) next.remove(packageName) else next.add(packageName)
+            s.copy(hiddenPackages = next)
+        }
+    }
+
+    fun recordAppLaunch(packageName: String) {
+        update { s ->
+            val lastUsed = s.appLastUsedMs.toMutableMap().apply {
+                put(packageName, System.currentTimeMillis())
+            }
+            val counts = s.appLaunchCounts.toMutableMap().apply {
+                put(packageName, (this[packageName] ?: 0) + 1)
+            }
+            s.copy(appLastUsedMs = lastUsed, appLaunchCounts = counts)
+        }
+    }
+
+    fun addWallpaper(path: String) {
+        update { s ->
+            val list = (s.wallpaperPaths + path).distinct()
+            s.copy(wallpaperPaths = list, activeWallpaperPath = path)
+        }
+    }
+
+    fun removeWallpaper(path: String) {
+        update { s ->
+            val list = s.wallpaperPaths.filterNot { it == path }
+            val active = if (s.activeWallpaperPath == path) list.firstOrNull() else s.activeWallpaperPath
+            s.copy(wallpaperPaths = list, activeWallpaperPath = active)
+        }
+    }
+
+    fun setFamilyNotice(message: String) {
+        update { s -> s.copy(familyNoticeText = message.take(400)) }
+    }
+
+    fun addOrUpdateWidget(widget: WebWidgetConfig) {
+        update { s ->
+            val existingIdx = s.widgets.indexOfFirst { it.id == widget.id }
+            val next = s.widgets.toMutableList()
+            if (existingIdx >= 0) {
+                next[existingIdx] = widget
+            } else {
+                next.add(widget)
+            }
+            s.copy(widgets = next)
+        }
+    }
+
+    fun addWebWidgetUrl(title: String, url: String) {
+        val cleanUrl = if (url.startsWith("http://") || url.startsWith("https://")) url else "https://$url"
+        val cleanTitle = title.ifBlank {
+            cleanUrl.removePrefix("https://").removePrefix("http://").substringBefore("/").take(26)
+        }
+        val widget = WebWidgetConfig(
+            id = "web_${UUID.randomUUID().toString().take(8)}",
+            title = cleanTitle,
+            type = WidgetType.WEB_URL,
+            url = cleanUrl,
+            refreshInterval = WidgetRefreshOption.MIN_1,
+            zoomPercent = 100,
+            enabled = true,
+            useMobileUserAgent = true
+        )
+        addOrUpdateWidget(widget)
+    }
+
+    fun removeWidget(id: String) {
+        update { s -> s.copy(widgets = s.widgets.filterNot { it.id == id }) }
+    }
+
+    fun toggleWidget(id: String) {
+        update { s ->
+            s.copy(widgets = s.widgets.map { if (it.id == id) it.copy(enabled = !it.enabled) else it })
+        }
+    }
+
+    fun recordDebloat(packageName: String, appLabel: String, action: String) {
+        update { s ->
+            val filtered = s.debloatHistory.filterNot { it.packageName == packageName }
+            val entry = DebloatRecord(
+                packageName = packageName,
+                appLabel = appLabel,
+                action = action,
+                timestampMs = System.currentTimeMillis()
+            )
+            s.copy(debloatHistory = listOf(entry) + filtered)
+        }
+    }
+
+    fun removeDebloatRecord(packageName: String) {
+        update { s ->
+            s.copy(debloatHistory = s.debloatHistory.filterNot { it.packageName == packageName })
+        }
+    }
+
+    fun addMacro(name: String, command: String) {
+        if (name.isBlank() || command.isBlank()) return
+        update { s ->
+            val macro = AdbMacro(
+                id = "m_${UUID.randomUUID().toString().take(6)}",
+                name = name.trim(),
+                command = command.trim()
+            )
+            s.copy(savedMacros = s.savedMacros + macro)
+        }
+    }
+
+    fun removeMacro(id: String) {
+        update { s -> s.copy(savedMacros = s.savedMacros.filterNot { it.id == id }) }
+    }
+
+    fun exportJson(): String = json.encodeToString(_settings.value)
+
+    fun importJson(rawJson: String): Result<LauncherSettings> {
+        return try {
+            val decoded = json.decodeFromString<LauncherSettings>(rawJson)
+            synchronized(lock) {
+                _settings.value = decoded
+                persist(decoded)
+            }
+            Result.success(decoded)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+}
