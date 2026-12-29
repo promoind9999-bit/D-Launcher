@@ -127,18 +127,103 @@ class PreferencesStore(context: Context) {
     }
 
     fun setFamilyNotice(message: String) {
-        update { s -> s.copy(familyNoticeText = message.take(400)) }
+        update { s -> s.copy(familyNoticeText = message.take(400), showFamilyNoticePill = true) }
     }
+
+    // --- Live Cricket Score Pills ---
+
+    fun pinScoreMatch(match: LiveCricketMatch, corner: PipCorner = PipCorner.TOP_RIGHT) {
+        update { s ->
+            val existing = s.pinnedScorePills.any { it.matchId == match.id }
+            val next = if (existing) {
+                s.pinnedScorePills.map {
+                    if (it.matchId == match.id) it.copy(fallbackMatch = match) else it
+                }
+            } else {
+                s.pinnedScorePills + PinnedScorePill(
+                    matchId = match.id,
+                    corner = corner,
+                    style = ScorePillStyle.GOOGLE_LIGHT,
+                    fallbackMatch = match
+                )
+            }
+            s.copy(pinnedScorePills = next)
+        }
+    }
+
+    fun unpinScoreMatch(matchId: String) {
+        update { s ->
+            s.copy(pinnedScorePills = s.pinnedScorePills.filterNot { it.matchId == matchId })
+        }
+    }
+
+    fun cycleScorePillCorner(matchId: String) {
+        update { s ->
+            s.copy(
+                pinnedScorePills = s.pinnedScorePills.map { pill ->
+                    if (pill.matchId == matchId) {
+                        val corners = PipCorner.entries
+                        val next = corners[(pill.corner.ordinal + 1) % corners.size]
+                        pill.copy(corner = next)
+                    } else pill
+                }
+            )
+        }
+    }
+
+    fun toggleScorePillStyle(matchId: String) {
+        update { s ->
+            s.copy(
+                pinnedScorePills = s.pinnedScorePills.map { pill ->
+                    if (pill.matchId == matchId) {
+                        val next = if (pill.style == ScorePillStyle.GOOGLE_LIGHT) {
+                            ScorePillStyle.FROSTED_DARK
+                        } else {
+                            ScorePillStyle.GOOGLE_LIGHT
+                        }
+                        pill.copy(style = next)
+                    } else pill
+                }
+            )
+        }
+    }
+
+    // --- Real Android AppWidgetHost widgets ---
+
+    fun addAndroidWidget(widget: PinnedAndroidWidget) {
+        update { s ->
+            val filtered = s.pinnedAndroidWidgets.filterNot { it.appWidgetId == widget.appWidgetId }
+            s.copy(pinnedAndroidWidgets = filtered + widget)
+        }
+    }
+
+    fun removeAndroidWidget(appWidgetId: Int) {
+        update { s ->
+            s.copy(pinnedAndroidWidgets = s.pinnedAndroidWidgets.filterNot { it.appWidgetId == appWidgetId })
+        }
+    }
+
+    fun cycleAndroidWidgetSize(appWidgetId: Int) {
+        update { s ->
+            s.copy(
+                pinnedAndroidWidgets = s.pinnedAndroidWidgets.map { w ->
+                    if (w.appWidgetId == appWidgetId) {
+                        val sizes = AndroidWidgetSize.entries
+                        val next = sizes[(w.size.ordinal + 1) % sizes.size]
+                        w.copy(size = next)
+                    } else w
+                }
+            )
+        }
+    }
+
+    // --- Legacy Web Widgets (kept for optional fallback / companion URL push) ---
 
     fun addOrUpdateWidget(widget: WebWidgetConfig) {
         update { s ->
             val existingIdx = s.widgets.indexOfFirst { it.id == widget.id }
             val next = s.widgets.toMutableList()
-            if (existingIdx >= 0) {
-                next[existingIdx] = widget
-            } else {
-                next.add(widget)
-            }
+            if (existingIdx >= 0) next[existingIdx] = widget else next.add(widget)
             s.copy(widgets = next)
         }
     }

@@ -4,18 +4,29 @@ import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Rect
 import com.dlauncher.tv.data.AppInfo
+import com.dlauncher.tv.data.AppTier
+import com.dlauncher.tv.data.PipCorner
+import com.dlauncher.tv.data.PipSize
 import com.dlauncher.tv.data.PreferencesStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.Locale
 
 class AdbCommands(
     private val context: Context,
     private val adbManager: AdbManager,
     private val preferencesStore: PreferencesStore
 ) {
+    @Volatile
+    private var freeformUnlockedSession = false
+
     companion object {
+        // Stable AOSP ActivityInfo.FLAG_SUPPORTS_PICTURE_IN_PICTURE constant
+        private const val FLAG_SUPPORTS_PICTURE_IN_PICTURE = 0x00400000
+
         val PROTECTED_PACKAGES: Set<String> = setOf(
             "android",
             "com.android.systemui",
@@ -152,7 +163,7 @@ class AdbCommands(
                 isLeanback = true,
                 isSystemApp = true,
                 isEnabled = true,
-                tier = com.dlauncher.tv.data.AppTier.SYSTEM
+                tier = AppTier.SYSTEM
             )
         }
         for (pkg in extraCandidates) {
@@ -167,7 +178,7 @@ class AdbCommands(
                         isLeanback = true,
                         isSystemApp = true,
                         isEnabled = true,
-                        tier = com.dlauncher.tv.data.AppTier.SYSTEM
+                        tier = AppTier.SYSTEM
                     )
                 }
             } catch (_: Exception) {
@@ -176,15 +187,19 @@ class AdbCommands(
         return map.values.toList()
     }
 
-    suspend fun setDLauncherAsDefaultHome(): ShellResult {
-        return adbManager.shell("cmd package set-home-activity com.dlauncher.tv/.MainActivity")
-    }
+    suspend fun setDLauncherAsDefaultHome(): ShellResult =
+        adbManager.shell("cmd package set-home-activity com.dlauncher.tv/.MainActivity")
 
-    suspend fun unlockFreeformMultiWindow(): ShellResult {
+    // --- Real App Corner PiP / Freeform Multi-Window (Android 10) ---
+
+    suspend fun unlockFreeformMultiWindow(force: Boolean = true): ShellResult {
+        if (!force && freeformUnlockedSession) {
+            return ShellResult("Freeform already enabled", "", 0, true)
+        }
         val cmds = listOf(
             "settings put global enable_freeform_support 1",
             "settings put global force_resizable_activities 1",
-            "settings put global enable_non_resizable_multi_window 1"
+            "settings put global force_allow_on_external 1"
         )
         val outputs = mutableListOf<String>()
         var allOk = true
@@ -193,33 +208,138 @@ class AdbCommands(
             if (!r.success) allOk = false
             if (r.combined.isNotBlank()) outputs.add(r.combined)
         }
+        if (allOk) freeformUnlockedSession = true
         return ShellResult(
-            stdout = if (allOk) "Freeform Multi-Window unlocked! Launch any app in corner mode." else outputs.joinToString("\n"),
+            stdout = if (allOk) "Freeform Multi-Window enabled! Apps can now float in any corner." else outputs.joinToString("\n"),
             stderr = "",
             exitCode = if (allOk) 0 else -1,
             success = allOk
         )
     }
 
-    suspend fun launchInFreeform(
-        componentName: String,
-        left: Int? = null,
-        top: Int? = null,
-        right: Int? = null,
-        bottom: Int? = null
-    ): ShellResult {
+    private suspend fun resolveRealDisplaySize(): Pair<Int, Int> {
         val dm = context.resources.displayMetrics
-        val l = left ?: (dm.widthPixels * 0.60f).toInt()
-        val t = top ?: (dm.heightPixels * 0.56f).toInt()
-        val r = right ?: (dm.widthPixels * 0.97f).toInt()
-        val b = bottom ?: (dm.heightPixels * 0.95f).toInt()
-        adbManager.shell("settings put global enable_freeform_support 1")
-        adbManager.shell("settings put global force_resizable_activities 1")
-        return adbManager.shell("am start --windowingMode 5 --bounds $l,$t,$r,$b -n $componentName")
+        val fallback = dm.widthPixels.coerceAtLeast(1280) to dm.heightPixels.coerceAtLeast(720)
+        return try {
+            val res = adbManager.shell("wm size")
+            if (!res.success || res.stdout.isBlank()) return fallback
+            // Prefer "Override size: WxH" if set, otherwise "Physical size: WxH"
+            val overrideMatch = Regex("""Override size:\s*(\d+)x(\d+)""").find(res.stdout)
+            val physicalMatch = Regex("""Physical size:\s*(\d+)x(\d+)""").find(res.stdout)
+            val match = overrideMatch ?: physicalMatch ?: return fallback
+            val w = match.groupValues[1].toIntOrNull() ?: return fallback
+            val h = match.groupValues[2].toIntOrNull() ?: return fallback
+            w to h
+        } catch (_: Exception) {
+            fallback
+        }
+    }
+
+    fun calculateCornerBounds(
+        screenW: Int,
+        screenH: Int,
+        corner: PipCorner,
+        sizePreset: PipSize
+    ): Rect {
+        val marginX = (screenW * 0.03f).toInt().coerceAtLeast(24)
+        val marginY = (screenH * 0.045f).toInt().coerceAtLeast(24)
+        val maxAvailW = (screenW - marginX * 2).coerceAtLeast(320)
+        val maxAvailH = (screenH - marginY * 2).coerceAtLeast(180)
+
+        var w = (screenW * sizePreset.widthFraction).toInt().coerceIn(320, maxAvailW)
+        var h = (w * 9) / 16
+        if (h > maxAvailH) {
+            h = maxAvailH
+            w = (h * 16) / 9
+        }
+
+        val left = when (corner) {
+            PipCorner.TOP_LEFT, PipCorner.BOTTOM_LEFT -> marginX
+            PipCorner.TOP_RIGHT, PipCorner.BOTTOM_RIGHT -> (screenW - marginX - w).coerceAtLeast(marginX)
+        }
+        val top = when (corner) {
+            PipCorner.TOP_LEFT, PipCorner.TOP_RIGHT -> marginY
+            PipCorner.BOTTOM_LEFT, PipCorner.BOTTOM_RIGHT -> (screenH - marginY - h).coerceAtLeast(marginY)
+        }
+        return Rect(left, top, left + w, top + h)
+    }
+
+    fun resolveLauncherComponent(packageName: String, preferredActivity: String = ""): String? {
+        if (preferredActivity.isNotBlank()) {
+            val normalized = if (preferredActivity.startsWith(".")) {
+                "$packageName$preferredActivity"
+            } else preferredActivity
+            return "$packageName/$normalized"
+        }
+        val pm = context.packageManager
+        val intent = pm.getLeanbackLaunchIntentForPackage(packageName)
+            ?: pm.getLaunchIntentForPackage(packageName)
+            ?: return null
+        val comp = intent.component ?: return null
+        return "${comp.packageName}/${comp.className}"
+    }
+
+    fun appSupportsNativePip(packageName: String, activityName: String = ""): Boolean {
+        return try {
+            val pm = context.packageManager
+            val compName = resolveLauncherComponent(packageName, activityName) ?: return false
+            val cls = compName.substringAfter("/")
+            val info = pm.getActivityInfo(android.content.ComponentName(packageName, cls), 0)
+            (info.flags and FLAG_SUPPORTS_PICTURE_IN_PICTURE) != 0
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    suspend fun launchAppInCornerPip(
+        packageName: String,
+        activityName: String = "",
+        corner: PipCorner = PipCorner.BOTTOM_RIGHT,
+        sizePreset: PipSize = PipSize.MEDIUM
+    ): ShellResult = withContext(Dispatchers.IO) {
+        val component = resolveLauncherComponent(packageName, activityName)
+            ?: return@withContext ShellResult("", "No launcher activity found for $packageName", -1, false)
+
+        unlockFreeformMultiWindow(force = false)
+        val (screenW, screenH) = resolveRealDisplaySize()
+        val rect = calculateCornerBounds(screenW, screenH, corner, sizePreset)
+
+        // Android 10 am start --bounds expects space-separated left top right bottom
+        val spaceCmd = "am start -n $component --windowingMode 5 --bounds ${rect.left} ${rect.top} ${rect.right} ${rect.bottom}"
+        val primaryRes = adbManager.shell(spaceCmd)
+        if (primaryRes.success && !primaryRes.combined.contains("Error", ignoreCase = true) && !primaryRes.combined.contains("Unknown option", ignoreCase = true)) {
+            return@withContext primaryRes
+        }
+
+        // Fallback for vendor ROM builds expecting comma-separated bounds
+        val commaCmd = "am start -n $component --windowingMode 5 --bounds ${rect.left},${rect.top},${rect.right},${rect.bottom}"
+        val fallbackRes = adbManager.shell(commaCmd)
+        if (fallbackRes.success && !fallbackRes.combined.contains("Error", ignoreCase = true)) {
+            return@withContext fallbackRes
+        }
+
+        // Final freeform fallback without explicit bounds
+        adbManager.shell("am start -n $component --windowingMode 5")
+    }
+
+    suspend fun expandAppFullscreen(packageName: String, activityName: String = ""): ShellResult {
+        val component = resolveLauncherComponent(packageName, activityName)
+            ?: return ShellResult("", "No launcher activity for $packageName", -1, false)
+        return adbManager.shell("am start -n $component --windowingMode 1")
+    }
+
+    suspend fun sendToNativePip(): ShellResult {
+        // Pressing HOME while a PiP-capable app is foregrounded triggers onUserLeaveHint() -> native PiP
+        return adbManager.shell("input keyevent 3")
+    }
+
+    suspend fun setSystemBrightness(fraction0To1: Float): ShellResult {
+        val value = (fraction0To1.coerceIn(0.08f, 1f) * 255f).toInt().coerceIn(20, 255)
+        return adbManager.shell("settings put system screen_brightness $value")
     }
 
     suspend fun setAnimationScale(scale: Float): ShellResult {
-        val s = String.format(java.util.Locale.US, "%.1f", scale)
+        val s = String.format(Locale.US, "%.1f", scale)
         val r1 = adbManager.shell("settings put global window_animation_scale $s")
         val r2 = adbManager.shell("settings put global transition_animation_scale $s")
         val r3 = adbManager.shell("settings put global animator_duration_scale $s")

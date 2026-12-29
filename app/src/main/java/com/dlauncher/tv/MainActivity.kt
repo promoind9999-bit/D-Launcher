@@ -1,5 +1,9 @@
 package com.dlauncher.tv
 
+import android.app.Activity
+import android.appwidget.AppWidgetHost
+import android.appwidget.AppWidgetManager
+import android.appwidget.AppWidgetProviderInfo
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
@@ -11,10 +15,14 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.Crossfade
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
@@ -26,7 +34,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -42,14 +49,21 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import androidx.core.content.FileProvider
 import androidx.lifecycle.lifecycleScope
+import com.dlauncher.tv.data.ActiveFreeformApp
 import com.dlauncher.tv.data.AppInfo
+import com.dlauncher.tv.data.LauncherMode
+import com.dlauncher.tv.data.PinnedAndroidWidget
+import com.dlauncher.tv.data.PipCorner
+import com.dlauncher.tv.data.PipSize
 import com.dlauncher.tv.data.PipState
 import com.dlauncher.tv.data.ScreenRoute
-import com.dlauncher.tv.data.WidgetRefreshOption
 import com.dlauncher.tv.server.CompanionEvent
 import com.dlauncher.tv.server.CompanionService
+import com.dlauncher.tv.ui.components.AndroidWidgetPickerDialog
 import com.dlauncher.tv.ui.components.FloatingPipOverlay
+import com.dlauncher.tv.ui.components.LiveScorePickerDialog
 import com.dlauncher.tv.ui.components.QrCompanionDialog
+import com.dlauncher.tv.ui.components.QuickSettingsOverlay
 import com.dlauncher.tv.ui.components.VirtualMouseOverlay
 import com.dlauncher.tv.ui.screens.AppsDrawerScreen
 import com.dlauncher.tv.ui.screens.PowerHubScreen
@@ -67,12 +81,26 @@ import java.io.File
 class MainActivity : ComponentActivity() {
 
     private lateinit var app: DLauncherApp
+    private lateinit var appWidgetManager: AppWidgetManager
+    private lateinit var appWidgetHost: AppWidgetHost
+
+    private var pendingWidgetInfo: AppWidgetProviderInfo? = null
+    private var pendingWidgetLabel: String = ""
+    private var pendingWidgetId: Int = -1
 
     private val lastInteractionMs = mutableLongStateOf(System.currentTimeMillis())
     private val currentRoute = mutableStateOf(ScreenRoute.HOME)
     private val showQrDialog = mutableStateOf(false)
+    private val showControlCenter = mutableStateOf(false)
+    private val showScorePicker = mutableStateOf(false)
+    private val showAndroidWidgetPicker = mutableStateOf(false)
     private val toastMessage = mutableStateOf<String?>(null)
-    private val pipState = mutableStateOf(PipState())
+
+    // Primary Corner PiP: Real installed Android app via ADB freeform multi-window
+    private val activeFreeformApp = mutableStateOf<ActiveFreeformApp?>(null)
+
+    // Optional secondary fallback: WebView stream player (hidden unless requested from Power Hub / QR)
+    private val fallbackWebPip = mutableStateOf(PipState())
 
     // Virtual mouse state
     private val virtualMouseActive = mutableStateOf(false)
@@ -84,7 +112,7 @@ class MainActivity : ComponentActivity() {
     private val sleepTimerRemainingMin = mutableStateOf<Int?>(null)
     private var sleepTimerJob: Job? = null
 
-    // Document pickers (no brittle storage path hacking!)
+    // Document pickers
     private val wallpaperPicker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
         if (uri != null) importWallpaper(uri)
     }
@@ -105,9 +133,39 @@ class MainActivity : ComponentActivity() {
         if (uri != null) importBackupFromUri(uri)
     }
 
+    // Native Android AppWidget binding & configuration launchers
+    private val bindWidgetLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val info = pendingWidgetInfo
+        val widgetId = pendingWidgetId
+        if (result.resultCode == Activity.RESULT_OK && info != null && widgetId != -1) {
+            configureOrFinalizeWidget(widgetId, info, pendingWidgetLabel)
+        } else {
+            if (widgetId != -1) runCatching { appWidgetHost.deleteAppWidgetId(widgetId) }
+            clearPendingWidget()
+            showToast("Widget binding cancelled")
+        }
+    }
+
+    private val configureWidgetLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val info = pendingWidgetInfo
+        val widgetId = pendingWidgetId
+        if (result.resultCode == Activity.RESULT_OK && info != null && widgetId != -1) {
+            saveBoundWidget(widgetId, info, pendingWidgetLabel)
+        } else {
+            if (widgetId != -1) runCatching { appWidgetHost.deleteAppWidgetId(widgetId) }
+            clearPendingWidget()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         app = applicationContext as DLauncherApp
+        appWidgetManager = AppWidgetManager.getInstance(this)
+        appWidgetHost = AppWidgetHost(this, APPWIDGET_HOST_ID)
 
         val dm = resources.displayMetrics
         cursorX.floatValue = dm.widthPixels * 0.5f
@@ -117,18 +175,18 @@ class MainActivity : ComponentActivity() {
             runCatching { CompanionService.start(this) }
         }
 
-        // Listen for real-time events pushed from the Phone QR Companion Server
+        // Listen for live events pushed from the Phone QR Companion Server
         lifecycleScope.launch {
             app.companionEventBus.events.collect { event ->
                 when (event) {
                     is CompanionEvent.OpenPip -> {
-                        pipState.value = pipState.value.copy(
+                        fallbackWebPip.value = fallbackWebPip.value.copy(
                             visible = true,
                             url = event.url,
                             title = event.title,
                             expandedFullscreen = false
                         )
-                        showToast("Opened PiP: ${event.title}")
+                        showToast("Opened fallback PiP: ${event.title}")
                     }
                     is CompanionEvent.AddWidget -> {
                         currentRoute.value = ScreenRoute.HOME
@@ -153,9 +211,17 @@ class MainActivity : ComponentActivity() {
                 val adbLogs by app.adbManager.logs.collectAsState()
                 val launchableApps by app.appRepository.launchableApps.collectAsState()
                 val allInstalledApps by app.appRepository.allInstalledApps.collectAsState()
+                val liveMatches by app.liveScoreRepository.matches.collectAsState()
+                val scoresLoading by app.liveScoreRepository.isLoading.collectAsState()
+                val scoresError by app.liveScoreRepository.errorMessage.collectAsState()
+
                 val route by currentRoute
-                val pip by pipState
+                val freeformApp by activeFreeformApp
+                val webPip by fallbackWebPip
                 val qrOpen by showQrDialog
+                val ccOpen by showControlCenter
+                val scorePickerOpen by showScorePicker
+                val widgetPickerOpen by showAndroidWidgetPicker
                 val toast by toastMessage
                 val mouseOn by virtualMouseActive
                 val sleepRemaining by sleepTimerRemainingMin
@@ -169,7 +235,6 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // Auto-clear toast pill after 3 seconds
                 LaunchedEffect(toast) {
                     if (toast != null) {
                         delay(3000L)
@@ -177,19 +242,19 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // Idle Auto-Wallpaper Return timer
-                LaunchedEffect(settings.idleTimeout, route, qrOpen) {
+                // Idle Auto-Wallpaper Return (pauses while dialogs or Control Center are open)
+                LaunchedEffect(settings.idleTimeout, route, qrOpen, ccOpen, scorePickerOpen, widgetPickerOpen) {
                     val timeoutSec = settings.idleTimeout.seconds
-                    if (timeoutSec <= 0 || route == ScreenRoute.HOME || qrOpen) return@LaunchedEffect
+                    if (timeoutSec <= 0 || route == ScreenRoute.HOME || qrOpen || ccOpen || scorePickerOpen || widgetPickerOpen) {
+                        return@LaunchedEffect
+                    }
                     while (true) {
                         delay(2000L)
                         val idleMs = System.currentTimeMillis() - lastInteractionMs.longValue
                         if (idleMs >= timeoutSec * 1000L) {
                             currentRoute.value = ScreenRoute.HOME
                             if (settings.autoFreezeIdleApps) {
-                                scope.launch {
-                                    app.adbCommands.boostRamAndCache(launchableApps)
-                                }
+                                scope.launch { app.adbCommands.boostRamAndCache(launchableApps) }
                             }
                             break
                         }
@@ -198,16 +263,33 @@ class MainActivity : ComponentActivity() {
 
                 val effectiveMode = remember(settings) { app.preferencesStore.effectiveMode(settings) }
 
-                BackHandler(enabled = route != ScreenRoute.HOME || mouseOn || pip.expandedFullscreen) {
+                BackHandler(
+                    enabled = route != ScreenRoute.HOME || mouseOn || webPip.expandedFullscreen ||
+                        ccOpen || scorePickerOpen || widgetPickerOpen
+                ) {
                     when {
                         mouseOn -> virtualMouseActive.value = false
-                        pip.expandedFullscreen -> pipState.value = pip.copy(expandedFullscreen = false)
+                        ccOpen -> showControlCenter.value = false
+                        scorePickerOpen -> showScorePicker.value = false
+                        widgetPickerOpen -> showAndroidWidgetPicker.value = false
+                        webPip.expandedFullscreen -> fallbackWebPip.value = webPip.copy(expandedFullscreen = false)
                         route != ScreenRoute.HOME -> currentRoute.value = ScreenRoute.HOME
                     }
                 }
 
-                Box(modifier = Modifier.fillMaxSize().background(DColors.Background)) {
-                    Crossfade(targetState = route, label = "screenRoute") { screen ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(DColors.Background)
+                ) {
+                    AnimatedContent(
+                        targetState = route,
+                        transitionSpec = {
+                            (fadeIn() + scaleIn(initialScale = 0.97f) + slideInVertically { it / 28 })
+                                .togetherWith(fadeOut() + slideOutVertically { it / 28 })
+                        },
+                        label = "screenTransition"
+                    ) { screen ->
                         when (screen) {
                             ScreenRoute.HOME -> WallpaperHomeScreen(
                                 settings = settings,
@@ -216,35 +298,45 @@ class MainActivity : ComponentActivity() {
                                 adbState = adbState,
                                 launchableApps = launchableApps,
                                 appRepository = app.appRepository,
+                                liveMatches = liveMatches,
+                                appWidgetHost = appWidgetHost,
+                                appWidgetManager = appWidgetManager,
+                                activeFreeformApp = freeformApp,
                                 onLaunchApp = { launchApp(it) },
                                 onUnpinDockApp = { pkg ->
                                     app.preferencesStore.toggleDockPin(pkg)
                                     showToast("Unpinned from dock")
                                 },
-                                onLaunchFreeform = { launchInFreeform(it) },
+                                onLaunchCornerPip = { launchAppInCornerPip(it) },
+                                onFreeformMoveCorner = { moveFreeformCorner() },
+                                onFreeformCycleSize = { cycleFreeformSize() },
+                                onFreeformExpand = { expandFreeformFullscreen() },
+                                onFreeformNativePip = { sendFreeformToNativePip() },
+                                onFreeformClose = { closeFreeformApp() },
                                 onToggleClockFormat = {
                                     app.preferencesStore.update { it.copy(use24HourClock = !it.use24HourClock) }
                                 },
-                                onBoostRam = { triggerBoost(launchableApps) },
+                                onOpenControlCenter = { showControlCenter.value = true },
+                                onOpenScorePicker = {
+                                    showScorePicker.value = true
+                                    scope.launch { app.liveScoreRepository.refreshNow() }
+                                },
+                                onCycleScoreCorner = { id -> app.preferencesStore.cycleScorePillCorner(id) },
+                                onToggleScoreStyle = { id -> app.preferencesStore.toggleScorePillStyle(id) },
+                                onUnpinScore = { id ->
+                                    app.preferencesStore.unpinScoreMatch(id)
+                                    showToast("Score pill removed")
+                                },
+                                onOpenAndroidWidgetPicker = { showAndroidWidgetPicker.value = true },
+                                onCycleAndroidWidgetSize = { id -> app.preferencesStore.cycleAndroidWidgetSize(id) },
+                                onRemoveAndroidWidget = { id -> removeAndroidWidget(id) },
+                                onDismissFamilyNotice = {
+                                    app.preferencesStore.update { it.copy(showFamilyNoticePill = false) }
+                                },
                                 onOpenApps = { currentRoute.value = ScreenRoute.APPS },
                                 onOpenPowerHub = { currentRoute.value = ScreenRoute.POWER_HUB },
                                 onOpenSettings = { currentRoute.value = ScreenRoute.SETTINGS },
-                                onOpenQrDialog = { showQrDialog.value = true },
-                                onOpenPip = { url, title ->
-                                    pipState.value = pipState.value.copy(
-                                        visible = true,
-                                        url = url,
-                                        title = title,
-                                        expandedFullscreen = false
-                                    )
-                                },
-                                onAddWidgetUrl = { title, url ->
-                                    app.preferencesStore.addWebWidgetUrl(title, url)
-                                    showToast("Added live widget")
-                                },
-                                onToggleWidgetPreset = { id ->
-                                    app.preferencesStore.toggleWidget(id)
-                                }
+                                onOpenQrDialog = { showQrDialog.value = true }
                             )
 
                             ScreenRoute.APPS -> AppsDrawerScreen(
@@ -259,7 +351,7 @@ class MainActivity : ComponentActivity() {
                                     }
                                 },
                                 onLaunchApp = { launchApp(it) },
-                                onLaunchFreeform = { launchInFreeform(it) },
+                                onLaunchCornerPip = { launchAppInCornerPip(it) },
                                 onToggleDockPin = { pkg ->
                                     app.preferencesStore.toggleDockPin(pkg)
                                     showToast("Updated Main Dock")
@@ -372,7 +464,7 @@ class MainActivity : ComponentActivity() {
                                 },
                                 onUnlockFreeform = {
                                     scope.launch {
-                                        val res = app.adbCommands.unlockFreeformMultiWindow()
+                                        val res = app.adbCommands.unlockFreeformMultiWindow(force = true)
                                         showToast(res.stdout.ifBlank { res.stderr })
                                     }
                                 },
@@ -381,6 +473,21 @@ class MainActivity : ComponentActivity() {
                                         val res = app.adbCommands.setForceLandscape(enabled)
                                         showToast(if (res.success) "Orientation updated" else res.stderr)
                                     }
+                                },
+                                onSetDefaultPipCorner = { c ->
+                                    app.preferencesStore.update { it.copy(defaultPipCorner = c) }
+                                },
+                                onSetDefaultPipSize = { s ->
+                                    app.preferencesStore.update { it.copy(defaultPipSize = s) }
+                                },
+                                onOpenFallbackWebPip = { url, title ->
+                                    fallbackWebPip.value = PipState(
+                                        visible = true,
+                                        url = url,
+                                        title = title,
+                                        corner = settings.defaultPipCorner,
+                                        size = settings.defaultPipSize
+                                    )
                                 },
                                 onSetSleepTimer = { mins -> startSleepTimer(mins) },
                                 onAddMacro = { name, cmd ->
@@ -395,15 +502,9 @@ class MainActivity : ComponentActivity() {
                                     }
                                 },
                                 onClearLogs = { app.adbManager.clearLogs() },
-                                onReboot = {
-                                    scope.launch { app.adbCommands.reboot() }
-                                },
-                                onRebootRecovery = {
-                                    scope.launch { app.adbCommands.rebootRecovery() }
-                                },
-                                onSleepNow = {
-                                    scope.launch { app.adbCommands.sleepScreen() }
-                                }
+                                onReboot = { scope.launch { app.adbCommands.reboot() } },
+                                onRebootRecovery = { scope.launch { app.adbCommands.rebootRecovery() } },
+                                onSleepNow = { scope.launch { app.adbCommands.sleepScreen() } }
                             )
 
                             ScreenRoute.SETTINGS -> SettingsScreen(
@@ -416,31 +517,12 @@ class MainActivity : ComponentActivity() {
                                     app.preferencesStore.removeWallpaper(path)
                                     showToast("Wallpaper removed")
                                 },
-                                onAddWidgetUrl = { title, url ->
-                                    app.preferencesStore.addWebWidgetUrl(title, url)
-                                    showToast("Widget added")
+                                onOpenScorePicker = {
+                                    showScorePicker.value = true
+                                    scope.launch { app.liveScoreRepository.refreshNow() }
                                 },
-                                onToggleWidget = { id -> app.preferencesStore.toggleWidget(id) },
-                                onCycleWidgetRefresh = { id ->
-                                    app.preferencesStore.update { s ->
-                                        s.copy(
-                                            widgets = s.widgets.map { w ->
-                                                if (w.id == id) {
-                                                    val opts = WidgetRefreshOption.entries
-                                                    val next = opts[(w.refreshInterval.ordinal + 1) % opts.size]
-                                                    w.copy(refreshInterval = next)
-                                                } else w
-                                            }
-                                        )
-                                    }
-                                },
-                                onDeleteWidget = { id ->
-                                    app.preferencesStore.removeWidget(id)
-                                    showToast("Widget removed")
-                                },
-                                onToggleCompanionServer = { enabled ->
-                                    toggleCompanionServer(enabled)
-                                },
+                                onOpenAndroidWidgetPicker = { showAndroidWidgetPicker.value = true },
+                                onToggleCompanionServer = { enabled -> toggleCompanionServer(enabled) },
                                 onOpenQrDialog = { showQrDialog.value = true },
                                 onExportConfig = { exportBackupLauncher.launch("dlauncher-backup.json") },
                                 onImportConfig = { importBackupLauncher.launch(arrayOf("application/json", "*/*")) }
@@ -448,19 +530,97 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
-                    // Persistent Corner PiP Overlay (stays alive across screen navigation!)
+                    // Software screen dimmer overlay (from Control Center slider)
+                    if (settings.dimLevel > 0.01f) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color.Black.copy(alpha = settings.dimLevel.coerceIn(0f, 0.72f)))
+                                .zIndex(80f)
+                        )
+                    }
+
+                    // Optional secondary WebView Stream Fallback PiP (hidden by default)
                     FloatingPipOverlay(
-                        state = pip,
-                        onUpdate = { pipState.value = it },
-                        onClose = { pipState.value = PipState() }
+                        state = webPip,
+                        onUpdate = { fallbackWebPip.value = it },
+                        onClose = { fallbackWebPip.value = PipState() }
                     )
 
-                    // Virtual Mouse Overlay (toggled by long-pressing Menu key)
+                    // Virtual Mouse Overlay
                     VirtualMouseOverlay(
                         enabled = mouseOn,
                         xPx = cursorX.floatValue,
                         yPx = cursorY.floatValue
                     )
+
+                    // Flagship Control Center / Quick Settings Overlay
+                    if (ccOpen) {
+                        QuickSettingsOverlay(
+                            mode = effectiveMode,
+                            health = health,
+                            adbState = adbState,
+                            dimLevel = settings.dimLevel,
+                            hasActiveFreeform = freeformApp != null,
+                            onDismiss = { showControlCenter.value = false },
+                            onDimChange = { dim ->
+                                app.preferencesStore.update { it.copy(dimLevel = dim) }
+                                scope.launch { app.adbCommands.setSystemBrightness(1f - dim) }
+                            },
+                            onBoostRam = { triggerBoost(launchableApps) },
+                            onCycleMode = {
+                                val modes = LauncherMode.entries
+                                val next = modes[(settings.launcherMode.ordinal + 1) % modes.size]
+                                app.preferencesStore.update { it.copy(launcherMode = next) }
+                                showToast("${next.label} Mode")
+                            },
+                            onOpenPipPicker = {
+                                currentRoute.value = ScreenRoute.APPS
+                                showToast("Long-press any app -> Open in Corner PiP")
+                            },
+                            onAddLiveScore = {
+                                showScorePicker.value = true
+                                scope.launch { app.liveScoreRepository.refreshNow() }
+                            },
+                            onAddAndroidWidget = { showAndroidWidgetPicker.value = true },
+                            onOpenQr = { showQrDialog.value = true },
+                            onOpenPowerHub = { currentRoute.value = ScreenRoute.POWER_HUB },
+                            onOpenSettings = { currentRoute.value = ScreenRoute.SETTINGS },
+                            onSleep = { scope.launch { app.adbCommands.sleepScreen() } },
+                            onReboot = { scope.launch { app.adbCommands.reboot() } }
+                        )
+                    }
+
+                    // Live Cricket Score Picker Dialog
+                    if (scorePickerOpen) {
+                        LiveScorePickerDialog(
+                            matches = liveMatches,
+                            pinnedIds = settings.pinnedScorePills.map { it.matchId }.toSet(),
+                            isLoading = scoresLoading,
+                            errorMessage = scoresError,
+                            onRefresh = { scope.launch { app.liveScoreRepository.refreshNow() } },
+                            onTogglePin = { match ->
+                                val alreadyPinned = settings.pinnedScorePills.any { it.matchId == match.id }
+                                if (alreadyPinned) {
+                                    app.preferencesStore.unpinScoreMatch(match.id)
+                                    showToast("Unpinned ${match.shortName}")
+                                } else {
+                                    app.preferencesStore.pinScoreMatch(match, settings.defaultPipCorner)
+                                    showToast("Pinned ${match.shortName}")
+                                }
+                            },
+                            onDismiss = { showScorePicker.value = false }
+                        )
+                    }
+
+                    // Real Android AppWidgetHost Picker Dialog
+                    if (widgetPickerOpen) {
+                        AndroidWidgetPickerDialog(
+                            appWidgetManager = appWidgetManager,
+                            onPickWidget = { info, label -> startBindingWidget(info, label) },
+                            onDismiss = { showAndroidWidgetPicker.value = false }
+                        )
+                    }
 
                     // QR Companion Dialog
                     if (qrOpen) {
@@ -481,12 +641,12 @@ class MainActivity : ComponentActivity() {
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .padding(bottom = 26.dp)
-                            .zIndex(120f)
+                            .zIndex(140f)
                     ) {
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(99.dp))
-                                .background(DColors.Surface.copy(alpha = 0.95f))
+                                .background(DColors.Surface.copy(alpha = 0.96f))
                                 .border(1.dp, DColors.Accent, RoundedCornerShape(99.dp))
                                 .padding(horizontal = 18.dp, vertical = 9.dp)
                         ) {
@@ -503,14 +663,28 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        runCatching { appWidgetHost.startListening() }
+    }
+
+    override fun onStop() {
+        runCatching { appWidgetHost.stopListening() }
+        super.onStop()
+    }
+
     override fun onResume() {
         super.onResume()
         app.systemMonitor.start()
+        if (app.preferencesStore.settings.value.pinnedScorePills.isNotEmpty()) {
+            app.liveScoreRepository.startAutoRefresh(30_000L)
+        }
         resetIdle()
     }
 
     override fun onPause() {
         app.systemMonitor.stop()
+        app.liveScoreRepository.stopAutoRefresh()
         super.onPause()
     }
 
@@ -535,7 +709,6 @@ class MainActivity : ComponentActivity() {
         resetIdle()
         val settings = app.preferencesStore.settings.value
 
-        // Toggle virtual mouse by long-pressing MENU key
         if (settings.virtualMouseShortcutEnabled && event.keyCode == KeyEvent.KEYCODE_MENU) {
             if (event.action == KeyEvent.ACTION_DOWN) {
                 if (event.repeatCount == 0) menuKeyDownAt = System.currentTimeMillis()
@@ -550,7 +723,6 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        // Handle D-Pad pointer navigation while Virtual Mouse is active
         if (virtualMouseActive.value && event.action == KeyEvent.ACTION_DOWN) {
             val dm = resources.displayMetrics
             val step = if (event.repeatCount > 3) 42f else 22f
@@ -582,7 +754,7 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        // Remote Color Key shortcuts
+        // Color key remote shortcuts
         if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
             when (event.keyCode) {
                 KeyEvent.KEYCODE_PROG_RED -> {
@@ -594,8 +766,7 @@ class MainActivity : ComponentActivity() {
                     return true
                 }
                 KeyEvent.KEYCODE_PROG_YELLOW -> {
-                    val cur = pipState.value
-                    pipState.value = if (cur.visible) cur.copy(visible = false) else PipState(visible = true, url = "https://m.youtube.com", title = "Corner YouTube")
+                    showControlCenter.value = !showControlCenter.value
                     return true
                 }
                 KeyEvent.KEYCODE_PROG_BLUE -> {
@@ -607,6 +778,155 @@ class MainActivity : ComponentActivity() {
 
         return super.dispatchKeyEvent(event)
     }
+
+    // --- Real Android AppWidgetHost binding flow ---
+
+    private fun startBindingWidget(info: AppWidgetProviderInfo, label: String) {
+        try {
+            val widgetId = appWidgetHost.allocateAppWidgetId()
+            pendingWidgetInfo = info
+            pendingWidgetLabel = label
+            pendingWidgetId = widgetId
+
+            val bound = appWidgetManager.bindAppWidgetIdIfAllowed(widgetId, info.provider)
+            if (bound) {
+                configureOrFinalizeWidget(widgetId, info, label)
+            } else {
+                val bindIntent = Intent(AppWidgetManager.ACTION_APPWIDGET_BIND).apply {
+                    putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, widgetId)
+                    putExtra(AppWidgetManager.EXTRA_APPWIDGET_PROVIDER, info.provider)
+                }
+                bindWidgetLauncher.launch(bindIntent)
+            }
+        } catch (e: Exception) {
+            clearPendingWidget()
+            showToast("Cannot add widget: ${e.message}")
+        }
+    }
+
+    private fun configureOrFinalizeWidget(widgetId: Int, info: AppWidgetProviderInfo, label: String) {
+        if (info.configure != null) {
+            try {
+                val cfgIntent = Intent(AppWidgetManager.ACTION_APPWIDGET_CONFIGURE).apply {
+                    component = info.configure
+                    putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, widgetId)
+                }
+                configureWidgetLauncher.launch(cfgIntent)
+            } catch (_: Exception) {
+                saveBoundWidget(widgetId, info, label)
+            }
+        } else {
+            saveBoundWidget(widgetId, info, label)
+        }
+    }
+
+    private fun saveBoundWidget(widgetId: Int, info: AppWidgetProviderInfo, label: String) {
+        app.preferencesStore.addAndroidWidget(
+            PinnedAndroidWidget(
+                appWidgetId = widgetId,
+                providerPackage = info.provider.packageName,
+                providerClass = info.provider.className,
+                label = label
+            )
+        )
+        clearPendingWidget()
+        currentRoute.value = ScreenRoute.HOME
+        showToast("Pinned widget: $label")
+    }
+
+    private fun removeAndroidWidget(widgetId: Int) {
+        runCatching { appWidgetHost.deleteAppWidgetId(widgetId) }
+        app.preferencesStore.removeAndroidWidget(widgetId)
+        showToast("Widget removed")
+    }
+
+    private fun clearPendingWidget() {
+        pendingWidgetInfo = null
+        pendingWidgetLabel = ""
+        pendingWidgetId = -1
+    }
+
+    // --- Real App Corner PiP (ADB Freeform) ---
+
+    private fun launchAppInCornerPip(info: AppInfo) {
+        val settings = app.preferencesStore.settings.value
+        val corner = settings.defaultPipCorner
+        val size = settings.defaultPipSize
+        val supportsPip = app.adbCommands.appSupportsNativePip(info.packageName, info.activityName)
+
+        showToast("Opening ${info.label} in ${corner.label} PiP...")
+        lifecycleScope.launch {
+            val res = app.adbCommands.launchAppInCornerPip(
+                packageName = info.packageName,
+                activityName = info.activityName,
+                corner = corner,
+                sizePreset = size
+            )
+            if (res.success) {
+                app.preferencesStore.recordAppLaunch(info.packageName)
+                activeFreeformApp.value = ActiveFreeformApp(
+                    packageName = info.packageName,
+                    label = info.label,
+                    activityName = info.activityName,
+                    corner = corner,
+                    size = size,
+                    supportsNativePip = supportsPip
+                )
+                showToast("${info.label} floating in ${corner.label}")
+            } else {
+                showToast("Corner PiP needs Local ADB connected — opening normally")
+                launchApp(info)
+            }
+        }
+    }
+
+    private fun moveFreeformCorner() {
+        val cur = activeFreeformApp.value ?: return
+        val nextCorner = PipCorner.entries[(cur.corner.ordinal + 1) % PipCorner.entries.size]
+        lifecycleScope.launch {
+            app.adbCommands.launchAppInCornerPip(cur.packageName, cur.activityName, nextCorner, cur.size)
+            activeFreeformApp.value = cur.copy(corner = nextCorner)
+            showToast("Moved ${cur.label} to ${nextCorner.label}")
+        }
+    }
+
+    private fun cycleFreeformSize() {
+        val cur = activeFreeformApp.value ?: return
+        val nextSize = PipSize.entries[(cur.size.ordinal + 1) % PipSize.entries.size]
+        lifecycleScope.launch {
+            app.adbCommands.launchAppInCornerPip(cur.packageName, cur.activityName, cur.corner, nextSize)
+            activeFreeformApp.value = cur.copy(size = nextSize)
+            showToast("Resized ${cur.label} to ${nextSize.label}")
+        }
+    }
+
+    private fun expandFreeformFullscreen() {
+        val cur = activeFreeformApp.value ?: return
+        lifecycleScope.launch {
+            app.adbCommands.expandAppFullscreen(cur.packageName, cur.activityName)
+            activeFreeformApp.value = null
+            showToast("Expanded ${cur.label}")
+        }
+    }
+
+    private fun sendFreeformToNativePip() {
+        val cur = activeFreeformApp.value ?: return
+        lifecycleScope.launch {
+            app.adbCommands.sendToNativePip()
+            showToast("Sent ${cur.label} to Native PiP")
+        }
+    }
+
+    private fun closeFreeformApp() {
+        val cur = activeFreeformApp.value ?: return
+        lifecycleScope.launch {
+            app.adbCommands.forceStop(cur.packageName)
+            activeFreeformApp.value = null
+            showToast("Closed ${cur.label}")
+        }
+    }
+
+    // --- Helpers ---
 
     private fun dispatchSyntheticTap(x: Float, y: Float) {
         val now = SystemClock.uptimeMillis()
@@ -629,18 +949,6 @@ class MainActivity : ComponentActivity() {
     private fun launchApp(info: AppInfo) {
         val ok = app.appRepository.launchApp(info.packageName)
         if (!ok) showToast("Cannot launch ${info.label}")
-    }
-
-    private fun launchInFreeform(info: AppInfo) {
-        lifecycleScope.launch {
-            val res = app.adbCommands.launchInFreeform(info.componentName)
-            if (!res.success) {
-                showToast("Freeform failed (${res.stderr.ifBlank { "check ADB" }}) — opening normally")
-                launchApp(info)
-            } else {
-                showToast("Launched ${info.label} in Corner Freeform")
-            }
-        }
     }
 
     private fun triggerBoost(apps: List<AppInfo>) {
@@ -774,5 +1082,9 @@ class MainActivity : ComponentActivity() {
         } catch (_: Exception) {
             null
         }
+    }
+
+    companion object {
+        private const val APPWIDGET_HOST_ID = 1024
     }
 }

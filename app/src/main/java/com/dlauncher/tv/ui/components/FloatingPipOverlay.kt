@@ -19,12 +19,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.MoveUp
-import androidx.compose.material.icons.rounded.VolumeOff
-import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -99,7 +99,7 @@ fun FloatingPipOverlay(
         } else {
             Modifier
                 .fillMaxWidth(state.size.widthFraction)
-                .fillMaxHeight(state.size.heightFraction)
+                .fillMaxHeight((state.size.widthFraction * 0.90f).coerceAtMost(0.60f))
         }
 
         Column(
@@ -179,7 +179,7 @@ fun FloatingPipOverlay(
                     onClick = { onUpdate(state.copy(muted = !state.muted)) }
                 ) {
                     Icon(
-                        imageVector = if (state.muted) Icons.Rounded.VolumeOff else Icons.Rounded.VolumeUp,
+                        imageVector = if (state.muted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
                         contentDescription = "Toggle mute",
                         tint = if (state.muted) DColors.Warning else Color.White,
                         modifier = Modifier

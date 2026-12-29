@@ -4,6 +4,7 @@ import android.app.Application
 import com.dlauncher.tv.adb.AdbCommands
 import com.dlauncher.tv.adb.AdbManager
 import com.dlauncher.tv.data.AppRepository
+import com.dlauncher.tv.data.LiveScoreRepository
 import com.dlauncher.tv.data.PreferencesStore
 import com.dlauncher.tv.server.CompanionEventBus
 import com.dlauncher.tv.util.SystemMonitor
@@ -28,6 +29,9 @@ class DLauncherApp : Application() {
     lateinit var appRepository: AppRepository
         private set
 
+    lateinit var liveScoreRepository: LiveScoreRepository
+        private set
+
     lateinit var systemMonitor: SystemMonitor
         private set
 
@@ -39,9 +43,9 @@ class DLauncherApp : Application() {
         adbManager = AdbManager(this, appScope)
         adbCommands = AdbCommands(this, adbManager, preferencesStore)
         appRepository = AppRepository(this, preferencesStore)
+        liveScoreRepository = LiveScoreRepository(this, appScope)
         systemMonitor = SystemMonitor(this, appScope)
 
-        // Attempt background ADB handshake immediately on launch without blocking UI.
         appScope.launch(Dispatchers.IO) {
             adbManager.startAutoReconnect()
             appRepository.refreshApps()

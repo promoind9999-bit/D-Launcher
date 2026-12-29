@@ -63,6 +63,84 @@ data class AdbMacro(
 )
 
 @Serializable
+data class LiveCricketMatch(
+    val id: String,
+    val leagueName: String,
+    val shortName: String,
+    val state: String, // "in", "pre", "post"
+    val stateLabel: String, // "Live", "Scheduled", "Final"
+    val statusSummary: String,
+    val team1Code: String,
+    val team1Name: String,
+    val team1Score: String,
+    val team1ColorHex: String = "",
+    val team1CountryCode: String = "",
+    val team2Code: String,
+    val team2Name: String,
+    val team2Score: String,
+    val team2ColorHex: String = "",
+    val team2CountryCode: String = "",
+    val updatedAtMs: Long = 0L
+) {
+    val isLive: Boolean get() = state.equals("in", ignoreCase = true)
+    val isCompleted: Boolean get() = state.equals("post", ignoreCase = true)
+}
+
+@Serializable
+enum class ScorePillStyle(val label: String) {
+    GOOGLE_LIGHT("Light"),
+    FROSTED_DARK("Dark")
+}
+
+@Serializable
+data class PinnedScorePill(
+    val matchId: String,
+    val corner: PipCorner = PipCorner.TOP_RIGHT,
+    val style: ScorePillStyle = ScorePillStyle.GOOGLE_LIGHT,
+    val fallbackMatch: LiveCricketMatch? = null
+)
+
+@Serializable
+enum class AndroidWidgetSize(val label: String, val widthFraction: Float, val heightDp: Int) {
+    COMPACT("Compact", 0.30f, 150),
+    MEDIUM("Medium", 0.44f, 185),
+    WIDE("Wide", 0.62f, 210)
+}
+
+@Serializable
+data class PinnedAndroidWidget(
+    val appWidgetId: Int,
+    val providerPackage: String,
+    val providerClass: String,
+    val label: String,
+    val size: AndroidWidgetSize = AndroidWidgetSize.MEDIUM
+)
+
+@Serializable
+enum class PipCorner(val label: String) {
+    TOP_LEFT("Top Left"),
+    TOP_RIGHT("Top Right"),
+    BOTTOM_LEFT("Bottom Left"),
+    BOTTOM_RIGHT("Bottom Right")
+}
+
+@Serializable
+enum class PipSize(val label: String, val widthFraction: Float) {
+    SMALL("S", 0.30f),
+    MEDIUM("M", 0.38f),
+    LARGE("L", 0.45f)
+}
+
+data class ActiveFreeformApp(
+    val packageName: String,
+    val label: String,
+    val activityName: String,
+    val corner: PipCorner = PipCorner.BOTTOM_RIGHT,
+    val size: PipSize = PipSize.MEDIUM,
+    val supportsNativePip: Boolean = false
+)
+
+@Serializable
 data class LauncherSettings(
     val use24HourClock: Boolean = false,
     val idleTimeout: IdleTimeoutOption = IdleTimeoutOption.MIN_2,
@@ -81,7 +159,10 @@ data class LauncherSettings(
     val slideshowIntervalSeconds: Int = 45,
     val burnInShiftEnabled: Boolean = true,
     val familyNoticeText: String = "Welcome home! Scan the QR code to send messages, links, or APKs to your TV.",
+    val showFamilyNoticePill: Boolean = false,
     val widgets: List<WebWidgetConfig> = defaultWidgets(),
+    val pinnedScorePills: List<PinnedScorePill> = emptyList(),
+    val pinnedAndroidWidgets: List<PinnedAndroidWidget> = emptyList(),
     val debloatHistory: List<DebloatRecord> = emptyList(),
     val savedMacros: List<AdbMacro> = defaultMacros(),
     val bootAutoBoost: Boolean = false,
@@ -93,7 +174,11 @@ data class LauncherSettings(
     val adbPort: Int = 5555,
     val virtualMouseShortcutEnabled: Boolean = true,
     val animationScale: Float = 0.5f,
-    val forceLandscape: Boolean = false
+    val forceLandscape: Boolean = false,
+    val dimLevel: Float = 0f,
+    val defaultPipCorner: PipCorner = PipCorner.BOTTOM_RIGHT,
+    val defaultPipSize: PipSize = PipSize.MEDIUM,
+    val blurWallpaper: Boolean = true
 )
 
 fun defaultWidgets(): List<WebWidgetConfig> = listOf(
@@ -101,29 +186,19 @@ fun defaultWidgets(): List<WebWidgetConfig> = listOf(
         id = "family_notice",
         title = "Family Notice Board",
         type = WidgetType.FAMILY_NOTICE,
-        enabled = true
+        enabled = false
     ),
     WebWidgetConfig(
         id = "system_gauges",
         title = "System Gauges",
         type = WidgetType.SYSTEM_GAUGES,
-        enabled = true
+        enabled = false
     ),
     WebWidgetConfig(
         id = "world_clock",
         title = "World Clock",
         type = WidgetType.WORLD_CLOCK,
-        enabled = true
-    ),
-    WebWidgetConfig(
-        id = "cricket_scores",
-        title = "Cricket Live Score",
-        type = WidgetType.WEB_URL,
-        url = "https://m.cricbuzz.com/cricket-match/live-scores",
-        refreshInterval = WidgetRefreshOption.SEC_30,
-        zoomPercent = 95,
-        enabled = false,
-        useMobileUserAgent = true
+        enabled = false
     )
 )
 
@@ -155,23 +230,10 @@ data class AppInfo(
     val componentName: String get() = "$packageName/$activityName"
 }
 
-enum class PipCorner(val label: String) {
-    TOP_LEFT("Top Left"),
-    TOP_RIGHT("Top Right"),
-    BOTTOM_LEFT("Bottom Left"),
-    BOTTOM_RIGHT("Bottom Right")
-}
-
-enum class PipSize(val label: String, val widthFraction: Float, val heightFraction: Float) {
-    SMALL("S", 0.24f, 0.24f),
-    MEDIUM("M", 0.34f, 0.34f),
-    LARGE("L", 0.46f, 0.46f)
-}
-
 data class PipState(
     val visible: Boolean = false,
     val url: String = "",
-    val title: String = "Corner PiP",
+    val title: String = "Web Stream Fallback",
     val corner: PipCorner = PipCorner.BOTTOM_RIGHT,
     val size: PipSize = PipSize.MEDIUM,
     val muted: Boolean = true,
