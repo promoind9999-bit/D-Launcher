@@ -303,10 +303,21 @@ class MainActivity : ComponentActivity() {
                                 appWidgetManager = appWidgetManager,
                                 activeFreeformApp = freeformApp,
                                 onLaunchApp = { launchApp(it) },
-                                onUnpinDockApp = { pkg ->
+                                onToggleDockPin = { pkg ->
                                     app.preferencesStore.toggleDockPin(pkg)
-                                    showToast("Unpinned from dock")
+                                    val nowPinned = pkg in app.preferencesStore.settings.value.pinnedDockPackages
+                                    showToast(if (nowPinned) "Pinned to Dock" else "Removed from Home")
                                 },
+                                onMoveDockApp = { pkg, delta ->
+                                    app.preferencesStore.moveDockApp(pkg, delta)
+                                },
+                                onForceStopAndClear = { target ->
+                                    scope.launch {
+                                        val res = app.adbCommands.clearCache(target.packageName)
+                                        showToast(if (res.success) "Stopped & cleared ${target.label}" else res.stderr)
+                                    }
+                                },
+                                onOpenAppInfo = { target -> app.appRepository.openAppInfo(target.packageName) },
                                 onLaunchCornerPip = { launchAppInCornerPip(it) },
                                 onFreeformMoveCorner = { moveFreeformCorner() },
                                 onFreeformCycleSize = { cycleFreeformSize() },

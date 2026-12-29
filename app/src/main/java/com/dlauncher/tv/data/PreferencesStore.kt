@@ -83,6 +83,19 @@ class PreferencesStore(context: Context) {
         }
     }
 
+    fun moveDockApp(packageName: String, delta: Int) {
+        update { s ->
+            val next = s.pinnedDockPackages.toMutableList()
+            val index = next.indexOf(packageName)
+            if (index == -1) return@update s
+            val target = (index + delta).coerceIn(0, next.lastIndex)
+            if (target == index) return@update s
+            val item = next.removeAt(index)
+            next.add(target, item)
+            s.copy(pinnedDockPackages = next)
+        }
+    }
+
     fun toggleFavorite(packageName: String) {
         update { s ->
             val next = s.favoritePackages.toMutableList()

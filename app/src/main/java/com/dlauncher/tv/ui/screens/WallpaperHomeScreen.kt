@@ -28,15 +28,19 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Campaign
+import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Fullscreen
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.MoveUp
-import androidx.compose.material.icons.rounded.OpenInFull
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.RocketLaunch
@@ -75,6 +79,7 @@ import com.dlauncher.tv.adb.AdbState
 import com.dlauncher.tv.data.ActiveFreeformApp
 import com.dlauncher.tv.data.AppInfo
 import com.dlauncher.tv.data.AppRepository
+import com.dlauncher.tv.data.AppTier
 import com.dlauncher.tv.data.LauncherMode
 import com.dlauncher.tv.data.LauncherSettings
 import com.dlauncher.tv.data.LiveCricketMatch
@@ -83,6 +88,7 @@ import com.dlauncher.tv.ui.components.AndroidAppWidgetCard
 import com.dlauncher.tv.ui.components.AppContextMenuModal
 import com.dlauncher.tv.ui.components.ContextMenuAction
 import com.dlauncher.tv.ui.components.DActionChip
+import com.dlauncher.tv.ui.components.DockAppPickerDialog
 import com.dlauncher.tv.ui.components.FocusCard
 import com.dlauncher.tv.ui.components.GlassPanel
 import com.dlauncher.tv.ui.components.LiveScorePill
@@ -111,7 +117,10 @@ fun WallpaperHomeScreen(
     appWidgetManager: AppWidgetManager,
     activeFreeformApp: ActiveFreeformApp?,
     onLaunchApp: (AppInfo) -> Unit,
-    onUnpinDockApp: (String) -> Unit,
+    onToggleDockPin: (String) -> Unit,
+    onMoveDockApp: (packageName: String, delta: Int) -> Unit,
+    onForceStopAndClear: (AppInfo) -> Unit,
+    onOpenAppInfo: (AppInfo) -> Unit,
     onLaunchCornerPip: (AppInfo) -> Unit,
     onFreeformMoveCorner: () -> Unit,
     onFreeformCycleSize: () -> Unit,
@@ -138,6 +147,7 @@ fun WallpaperHomeScreen(
     var shiftStep by remember { mutableIntStateOf(0) }
     var wallpaperIndex by remember { mutableIntStateOf(0) }
     var selectedDockMenuApp by remember { mutableStateOf<AppInfo?>(null) }
+    var showDockAppPicker by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         while (true) {
@@ -607,6 +617,17 @@ fun WallpaperHomeScreen(
                             )
                         }
 
+                        // Clean "+" Add App squircle tile to pin any TV/mobile app directly to the dock
+                        item(key = "dock_add_app") {
+                            DockSystemIcon(
+                                label = "Add",
+                                icon = Icons.Rounded.Add,
+                                sizeDp = if (scale.isCompact) 50 else 58,
+                                accent = DColors.Accent,
+                                onClick = { showDockAppPicker = true }
+                            )
+                        }
+
                         // Subtle divider inside floating dock
                         item {
                             Box(
@@ -651,32 +672,80 @@ fun WallpaperHomeScreen(
         }
     }
 
-    // Focus-locked Dock Long-Press Context Menu
+    // Fast Picker Dialog to add/remove TV & mobile apps on the Main Screen Dock
+    if (showDockAppPicker) {
+        DockAppPickerDialog(
+            apps = launchableApps,
+            pinnedPackages = settings.pinnedDockPackages,
+            appRepository = appRepository,
+            onTogglePin = onToggleDockPin,
+            onDismiss = { showDockAppPicker = false }
+        )
+    }
+
+    // Focus-locked Dock Long-Press Context Menu (zero accidental launch)
     selectedDockMenuApp?.let { app ->
-        AppContextMenuModal(
-            title = app.label,
-            subtitle = app.packageName,
-            badgeText = if (app.isLeanback) "TV" else "Mobile",
-            badgeColor = if (app.isLeanback) DColors.Accent else DColors.Warning,
-            actions = listOf(
+        val idx = pinnedApps.indexOfFirst { it.packageName == app.packageName }
+        val actions = buildList {
+            add(
                 ContextMenuAction(
                     label = "Open in Corner PiP",
                     icon = Icons.Rounded.PictureInPictureAlt,
                     primary = true,
                     onClick = { onLaunchCornerPip(app) }
-                ),
-                ContextMenuAction(
-                    label = "Open Fullscreen",
-                    icon = Icons.Rounded.OpenInFull,
-                    onClick = { onLaunchApp(app) }
-                ),
-                ContextMenuAction(
-                    label = "Unpin from Dock",
-                    icon = Icons.Rounded.DeleteOutline,
-                    accentColor = DColors.Warning,
-                    onClick = { onUnpinDockApp(app.packageName) }
                 )
-            ),
+            )
+            if (idx > 0) {
+                add(
+                    ContextMenuAction(
+                        label = "Move Left",
+                        icon = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
+                        onClick = { onMoveDockApp(app.packageName, -1) }
+                    )
+                )
+            }
+            if (idx >= 0 && idx < pinnedApps.lastIndex) {
+                add(
+                    ContextMenuAction(
+                        label = "Move Right",
+                        icon = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                        onClick = { onMoveDockApp(app.packageName, +1) }
+                    )
+                )
+            }
+            if (app.tier != AppTier.PROTECTED) {
+                add(
+                    ContextMenuAction(
+                        label = "Force Stop & Clear Cache",
+                        icon = Icons.Rounded.CleaningServices,
+                        accentColor = DColors.Warning,
+                        onClick = { onForceStopAndClear(app) }
+                    )
+                )
+            }
+            add(
+                ContextMenuAction(
+                    label = "App Info",
+                    icon = Icons.Rounded.Info,
+                    onClick = { onOpenAppInfo(app) }
+                )
+            )
+            add(
+                ContextMenuAction(
+                    label = "Remove from Home",
+                    icon = Icons.Rounded.DeleteOutline,
+                    accentColor = DColors.Danger,
+                    onClick = { onToggleDockPin(app.packageName) }
+                )
+            )
+        }
+
+        AppContextMenuModal(
+            title = app.label,
+            subtitle = app.packageName,
+            badgeText = if (app.isLeanback) "TV" else "Mobile",
+            badgeColor = if (app.isLeanback) DColors.Accent else DColors.Warning,
+            actions = actions,
             onDismiss = { selectedDockMenuApp = null }
         )
     }
