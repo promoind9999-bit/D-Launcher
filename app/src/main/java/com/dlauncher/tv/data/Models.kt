@@ -1,5 +1,6 @@
 package com.dlauncher.tv.data
 
+import androidx.compose.runtime.Immutable
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -35,6 +36,7 @@ enum class WidgetRefreshOption(val label: String, val seconds: Int) {
     MANUAL("Manual", 0)
 }
 
+@Immutable
 @Serializable
 data class WebWidgetConfig(
     val id: String,
@@ -47,6 +49,7 @@ data class WebWidgetConfig(
     val useMobileUserAgent: Boolean = true
 )
 
+@Immutable
 @Serializable
 data class DebloatRecord(
     val packageName: String,
@@ -55,6 +58,7 @@ data class DebloatRecord(
     val timestampMs: Long
 )
 
+@Immutable
 @Serializable
 data class AdbMacro(
     val id: String,
@@ -62,6 +66,7 @@ data class AdbMacro(
     val command: String
 )
 
+@Immutable
 @Serializable
 data class LiveCricketMatch(
     val id: String,
@@ -92,6 +97,7 @@ enum class ScorePillStyle(val label: String) {
     FROSTED_DARK("Dark")
 }
 
+@Immutable
 @Serializable
 data class PinnedScorePill(
     val matchId: String,
@@ -107,6 +113,7 @@ enum class AndroidWidgetSize(val label: String, val widthFraction: Float, val he
     WIDE("Wide", 0.62f, 210)
 }
 
+@Immutable
 @Serializable
 data class PinnedAndroidWidget(
     val appWidgetId: Int,
@@ -126,20 +133,38 @@ enum class PipCorner(val label: String) {
 
 @Serializable
 enum class PipSize(val label: String, val widthFraction: Float) {
-    SMALL("S", 0.30f),
-    MEDIUM("M", 0.38f),
-    LARGE("L", 0.45f)
+    SMALL("S", 0.32f),
+    MEDIUM("M", 0.40f),
+    LARGE("L", 0.48f)
 }
 
+@Immutable
 data class ActiveFreeformApp(
     val packageName: String,
     val label: String,
     val activityName: String,
     val corner: PipCorner = PipCorner.BOTTOM_RIGHT,
     val size: PipSize = PipSize.MEDIUM,
-    val supportsNativePip: Boolean = false
+    val supportsNativePip: Boolean = false,
+    val taskId: Int? = null,
+    val windowingMode: Int? = null
 )
 
+@Immutable
+data class PipDiagnostic(
+    val packageName: String = "",
+    val appLabel: String = "",
+    val freeformFlag: String = "unknown",
+    val justEnabledFreeform: Boolean = false,
+    val taskId: Int? = null,
+    val actualWindowingMode: Int? = null,
+    val requestedBounds: String = "",
+    val rawOutput: String = "",
+    val forcedFullscreen: Boolean = false,
+    val timestampMs: Long = 0L
+)
+
+@Immutable
 @Serializable
 data class LauncherSettings(
     val use24HourClock: Boolean = false,
@@ -216,6 +241,7 @@ enum class AppTier(val label: String) {
     PROTECTED("Protected")
 }
 
+@Immutable
 data class AppInfo(
     val packageName: String,
     val label: String,
@@ -230,6 +256,7 @@ data class AppInfo(
     val componentName: String get() = "$packageName/$activityName"
 }
 
+@Immutable
 data class PipState(
     val visible: Boolean = false,
     val url: String = "",
@@ -240,6 +267,7 @@ data class PipState(
     val expandedFullscreen: Boolean = false
 )
 
+@Immutable
 data class SystemHealth(
     val freeRamPercent: Int = 0,
     val freeRamMb: Long = 0,

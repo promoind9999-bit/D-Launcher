@@ -1,27 +1,45 @@
 package com.dlauncher.tv.adb
 
 import android.app.ActivityManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Rect
 import com.dlauncher.tv.data.AppInfo
+import com.dlauncher.tv.data.AppRepository
 import com.dlauncher.tv.data.AppTier
 import com.dlauncher.tv.data.PipCorner
+import com.dlauncher.tv.data.PipDiagnostic
 import com.dlauncher.tv.data.PipSize
 import com.dlauncher.tv.data.PreferencesStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
 
+data class PipLaunchOutcome(
+    val launched: Boolean,
+    val taskId: Int?,
+    val actualWindowingMode: Int?,
+    val forcedFullscreen: Boolean,
+    val justEnabledFreeform: Boolean,
+    val diagnostic: PipDiagnostic,
+    val shellResult: ShellResult
+)
+
 class AdbCommands(
     private val context: Context,
     private val adbManager: AdbManager,
-    private val preferencesStore: PreferencesStore
+    private val preferencesStore: PreferencesStore,
+    private val appRepository: AppRepository
 ) {
-    @Volatile
-    private var freeformUnlockedSession = false
+    private val _lastPipDiagnostic = MutableStateFlow<PipDiagnostic?>(null)
+    val lastPipDiagnostic: StateFlow<PipDiagnostic?> = _lastPipDiagnostic.asStateFlow()
 
     companion object {
         // Stable AOSP ActivityInfo.FLAG_SUPPORTS_PICTURE_IN_PICTURE constant
@@ -105,6 +123,8 @@ class AdbCommands(
         val res = adbManager.shell("pm uninstall --user 0 $packageName")
         if (res.success && !res.stdout.contains("Failure", ignoreCase = true)) {
             preferencesStore.recordDebloat(packageName, appLabel, "UNINSTALLED")
+            // Optimistic instant UI removal — zero waiting for BroadcastReceiver
+            appRepository.optimisticRemovePackage(packageName)
         }
         return res
     }
@@ -116,6 +136,8 @@ class AdbCommands(
         val res = adbManager.shell("pm disable-user --user 0 $packageName")
         if (res.success && !res.stdout.contains("SecurityException", ignoreCase = true)) {
             preferencesStore.recordDebloat(packageName, appLabel, "DISABLED")
+            // Optimistic instant UI removal from launcher & dock
+            appRepository.optimisticMarkDisabled(packageName)
         }
         return res
     }
@@ -126,6 +148,7 @@ class AdbCommands(
         val ok = installRes.success || enableRes.success
         if (ok) {
             preferencesStore.removeDebloatRecord(packageName)
+            appRepository.refreshApps(pruneStale = false)
         }
         val msg = buildString {
             if (installRes.combined.isNotBlank()) append(installRes.combined)
@@ -190,31 +213,77 @@ class AdbCommands(
     suspend fun setDLauncherAsDefaultHome(): ShellResult =
         adbManager.shell("cmd package set-home-activity com.dlauncher.tv/.MainActivity")
 
-    // --- Real App Corner PiP / Freeform Multi-Window (Android 10) ---
+    // --- Android 10 Real App Corner PiP / Freeform Multi-Window + Diagnostics ---
+
+    suspend fun getFreeformFlag(): String = withContext(Dispatchers.IO) {
+        val r = adbManager.shell("settings get global enable_freeform_support")
+        if (r.success) r.stdout.trim().ifBlank { "null" } else "error"
+    }
+
+    /**
+     * Checks `enable_freeform_support`, enables all 3 Android 10 multi-window global flags
+     * when missing, and returns Pair(ShellResult, wasJustEnabled).
+     */
+    suspend fun ensureFreeformEnabledWithStatus(force: Boolean = false): Pair<ShellResult, Boolean> =
+        withContext(Dispatchers.IO) {
+            val current = getFreeformFlag()
+            if (!force && current == "1") {
+                return@withContext ShellResult("enable_freeform_support=1 (already enabled)", "", 0, true) to false
+            }
+            val cmds = listOf(
+                "settings put global enable_freeform_support 1",
+                "settings put global force_resizable_activities 1",
+                "settings put global force_allow_on_external 1"
+            )
+            val outputs = mutableListOf<String>()
+            var allOk = true
+            for (c in cmds) {
+                val r = adbManager.shell(c)
+                if (!r.success) allOk = false
+                if (r.combined.isNotBlank()) outputs.add(r.combined)
+            }
+            val wasJustEnabled = current != "1" && allOk
+            val msg = if (allOk) {
+                if (wasJustEnabled) {
+                    "Freeform enabled! Android 10 TV boxes usually need ONE reboot for it to take effect."
+                } else {
+                    "Freeform Multi-Window flags verified (enable_freeform_support=1)."
+                }
+            } else {
+                outputs.joinToString("\n").ifBlank { "Failed to update freeform flags" }
+            }
+            ShellResult(msg, "", if (allOk) 0 else -1, allOk) to wasJustEnabled
+        }
 
     suspend fun unlockFreeformMultiWindow(force: Boolean = true): ShellResult {
-        if (!force && freeformUnlockedSession) {
-            return ShellResult("Freeform already enabled", "", 0, true)
-        }
-        val cmds = listOf(
-            "settings put global enable_freeform_support 1",
-            "settings put global force_resizable_activities 1",
-            "settings put global force_allow_on_external 1"
+        val (res, _) = ensureFreeformEnabledWithStatus(force = force)
+        probeFreeformStatus()
+        return res
+    }
+
+    suspend fun grantPipPermissions(packageName: String) {
+        adbManager.shell("cmd appops set $packageName PICTURE_IN_PICTURE allow")
+        adbManager.shell("appops set $packageName SYSTEM_ALERT_WINDOW allow")
+    }
+
+    suspend fun probeFreeformStatus(): PipDiagnostic = withContext(Dispatchers.IO) {
+        val flag = getFreeformFlag()
+        val stackOut = adbManager.shell("am stack list").combined.take(480)
+        val prev = _lastPipDiagnostic.value
+        val diag = PipDiagnostic(
+            packageName = prev?.packageName.orEmpty(),
+            appLabel = prev?.appLabel.orEmpty(),
+            freeformFlag = flag,
+            justEnabledFreeform = prev?.justEnabledFreeform ?: false,
+            taskId = prev?.taskId,
+            actualWindowingMode = prev?.actualWindowingMode,
+            requestedBounds = prev?.requestedBounds.orEmpty(),
+            rawOutput = stackOut.ifBlank { "No stack output (check ADB connection)" },
+            forcedFullscreen = prev?.forcedFullscreen ?: false,
+            timestampMs = System.currentTimeMillis()
         )
-        val outputs = mutableListOf<String>()
-        var allOk = true
-        for (c in cmds) {
-            val r = adbManager.shell(c)
-            if (!r.success) allOk = false
-            if (r.combined.isNotBlank()) outputs.add(r.combined)
-        }
-        if (allOk) freeformUnlockedSession = true
-        return ShellResult(
-            stdout = if (allOk) "Freeform Multi-Window enabled! Apps can now float in any corner." else outputs.joinToString("\n"),
-            stderr = "",
-            exitCode = if (allOk) 0 else -1,
-            success = allOk
-        )
+        _lastPipDiagnostic.value = diag
+        diag
     }
 
     private suspend fun resolveRealDisplaySize(): Pair<Int, Int> {
@@ -223,7 +292,6 @@ class AdbCommands(
         return try {
             val res = adbManager.shell("wm size")
             if (!res.success || res.stdout.isBlank()) return fallback
-            // Prefer "Override size: WxH" if set, otherwise "Physical size: WxH"
             val overrideMatch = Regex("""Override size:\s*(\d+)x(\d+)""").find(res.stdout)
             val physicalMatch = Regex("""Physical size:\s*(\d+)x(\d+)""").find(res.stdout)
             val match = overrideMatch ?: physicalMatch ?: return fallback
@@ -284,43 +352,208 @@ class AdbCommands(
             val pm = context.packageManager
             val compName = resolveLauncherComponent(packageName, activityName) ?: return false
             val cls = compName.substringAfter("/")
-            val info = pm.getActivityInfo(android.content.ComponentName(packageName, cls), 0)
+            val info = pm.getActivityInfo(ComponentName(packageName, cls), 0)
             (info.flags and FLAG_SUPPORTS_PICTURE_IN_PICTURE) != 0
         } catch (_: Exception) {
             false
         }
     }
 
+    private data class ParsedTask(val taskId: Int, val windowingMode: Int?)
+
+    /**
+     * Parses taskId and active windowing mode for a package from `am stack list`
+     * with fallback to `dumpsys activity activities`.
+     */
+    private suspend fun findTaskForPackage(packageName: String): Pair<ParsedTask?, String> {
+        val stackRes = adbManager.shell("am stack list")
+        val stackOut = stackRes.stdout
+        if (stackOut.isNotBlank()) {
+            var currentMode: Int? = null
+            val lines = stackOut.lines()
+            for (line in lines) {
+                val trimmed = line.trim()
+                if (trimmed.startsWith("Stack id=")) {
+                    val modeMatch = Regex("""mode=(\d+)""").find(trimmed)
+                        ?: Regex("""windowingMode=(\d+)""").find(trimmed)
+                    currentMode = modeMatch?.groupValues?.get(1)?.toIntOrNull()
+                }
+                if (trimmed.startsWith("taskId=") && trimmed.contains(packageName)) {
+                    val tid = Regex("""taskId=(\d+)""").find(trimmed)?.groupValues?.get(1)?.toIntOrNull()
+                    if (tid != null) {
+                        val lineMode = Regex("""mode=(\d+)""").find(trimmed)?.groupValues?.get(1)?.toIntOrNull()
+                            ?: Regex("""windowingMode=(\d+)""").find(trimmed)?.groupValues?.get(1)?.toIntOrNull()
+                            ?: currentMode
+                        return ParsedTask(tid, lineMode) to stackOut.take(500)
+                    }
+                }
+            }
+        }
+
+        // Fallback: parse `dumpsys activity activities`
+        val dumpRes = adbManager.shell("dumpsys activity activities | grep -E \"TaskRecord|mWindowingMode|${packageName}\" | head -n 40")
+        val dumpOut = dumpRes.stdout
+        val trRegex = Regex("""TaskRecord\{[^}]*#(\d+)[^}]*${Regex.escape(packageName)}""")
+        val taskId = trRegex.find(dumpOut)?.groupValues?.get(1)?.toIntOrNull()
+            ?: Regex("""#(\d+).*${Regex.escape(packageName)}""").find(dumpOut)?.groupValues?.get(1)?.toIntOrNull()
+        val mode = Regex("""mWindowingMode=(\d+)""").find(dumpOut)?.groupValues?.get(1)?.toIntOrNull()
+            ?: Regex("""windowingMode=(\d+)""").find(dumpOut)?.groupValues?.get(1)?.toIntOrNull()
+
+        val found = if (taskId != null) ParsedTask(taskId, mode) else null
+        return found to (stackOut.ifBlank { dumpOut }).take(500)
+    }
+
+    /**
+     * Complete Android 10 multi-step Corner PiP launch + explicit task resize + verification.
+     */
     suspend fun launchAppInCornerPip(
         packageName: String,
+        appLabel: String,
         activityName: String = "",
         corner: PipCorner = PipCorner.BOTTOM_RIGHT,
         sizePreset: PipSize = PipSize.MEDIUM
-    ): ShellResult = withContext(Dispatchers.IO) {
+    ): PipLaunchOutcome = withContext(Dispatchers.IO) {
         val component = resolveLauncherComponent(packageName, activityName)
-            ?: return@withContext ShellResult("", "No launcher activity found for $packageName", -1, false)
+        if (component == null) {
+            val diag = PipDiagnostic(
+                packageName = packageName,
+                appLabel = appLabel,
+                rawOutput = "No launcher activity found for $packageName",
+                timestampMs = System.currentTimeMillis()
+            )
+            _lastPipDiagnostic.value = diag
+            return@withContext PipLaunchOutcome(false, null, null, false, false, diag, ShellResult("", diag.rawOutput, -1, false))
+        }
 
-        unlockFreeformMultiWindow(force = false)
+        // Step 1: Check & enable Freeform flags + grant PiP/overlay appops
+        val (_, justEnabled) = ensureFreeformEnabledWithStatus(force = false)
+        val freeformFlag = getFreeformFlag()
+        grantPipPermissions(packageName)
+
+        // Step 2: Compute real corner bounds from `wm size` (fallback DisplayMetrics)
         val (screenW, screenH) = resolveRealDisplaySize()
         val rect = calculateCornerBounds(screenW, screenH, corner, sizePreset)
+        val boundsStr = "${rect.left} ${rect.top} ${rect.right} ${rect.bottom}"
 
-        // Android 10 am start --bounds expects space-separated left top right bottom
-        val spaceCmd = "am start -n $component --windowingMode 5 --bounds ${rect.left} ${rect.top} ${rect.right} ${rect.bottom}"
-        val primaryRes = adbManager.shell(spaceCmd)
-        if (primaryRes.success && !primaryRes.combined.contains("Error", ignoreCase = true) && !primaryRes.combined.contains("Unknown option", ignoreCase = true)) {
-            return@withContext primaryRes
+        // Step 3: Launch with FLAG_ACTIVITY_NEW_TASK (0x10000000) & windowingMode 5 (freeform)
+        val launchCmd = "am start -n $component -f 0x10000000 --windowingMode 5"
+        val launchRes = adbManager.shell(launchCmd)
+        val rawLog = StringBuilder().apply {
+            appendLine("$ $launchCmd")
+            if (launchRes.combined.isNotBlank()) appendLine(launchRes.combined.trim())
         }
 
-        // Fallback for vendor ROM builds expecting comma-separated bounds
-        val commaCmd = "am start -n $component --windowingMode 5 --bounds ${rect.left},${rect.top},${rect.right},${rect.bottom}"
-        val fallbackRes = adbManager.shell(commaCmd)
-        if (fallbackRes.success && !fallbackRes.combined.contains("Error", ignoreCase = true)) {
-            return@withContext fallbackRes
+        // Step 4: Wait ~500ms for ActivityManager to create/attach task, then locate exact taskId
+        delay(500L)
+        var (taskInfo, stackSnippet) = findTaskForPackage(packageName)
+        var taskId = taskInfo?.taskId
+        var mode = taskInfo?.windowingMode
+
+        if (taskId != null) {
+            // Explicit Android 10 task resize
+            val resizeCmd = "am task resize $taskId $boundsStr"
+            val resizeRes = adbManager.shell(resizeCmd)
+            rawLog.appendLine("$ $resizeCmd -> ${resizeRes.combined.trim().ifBlank { "exit=${resizeRes.exitCode}" }}")
+
+            // If still forced fullscreen (mode=1), try explicit set-windowing-mode + resize
+            if (mode == 1) {
+                val modeCmd = "am task set-windowing-mode $taskId 5"
+                val modeRes = adbManager.shell(modeCmd)
+                rawLog.appendLine("$ $modeCmd -> ${modeRes.combined.trim().ifBlank { "exit=${modeRes.exitCode}" }}")
+                delay(200L)
+                adbManager.shell(resizeCmd)
+            }
+
+            // Step 5: Verify resulting windowing mode from `am stack list`
+            val (verified, afterSnippet) = findTaskForPackage(packageName)
+            mode = verified?.windowingMode ?: mode
+            stackSnippet = afterSnippet
+        } else {
+            // Fallback try direct --bounds on start command if taskId could not be parsed
+            val fallbackCmd = "am start -n $component -f 0x10000000 --windowingMode 5 --bounds $boundsStr"
+            val fbRes = adbManager.shell(fallbackCmd)
+            rawLog.appendLine("$ $fallbackCmd -> ${fbRes.combined.trim()}")
         }
 
-        // Final freeform fallback without explicit bounds
-        adbManager.shell("am start -n $component --windowingMode 5")
+        // Append stack snippet to diagnostics
+        if (stackSnippet.isNotBlank()) {
+            rawLog.appendLine("--- stack ---").append(stackSnippet.take(360))
+        }
+
+        val forcedFullscreen = (mode == 1) || (mode != null && mode != 5 && mode != 2)
+        val diag = PipDiagnostic(
+            packageName = packageName,
+            appLabel = appLabel,
+            freeformFlag = freeformFlag,
+            justEnabledFreeform = justEnabled,
+            taskId = taskId,
+            actualWindowingMode = mode,
+            requestedBounds = boundsStr,
+            rawOutput = rawLog.toString().trim().take(900),
+            forcedFullscreen = forcedFullscreen,
+            timestampMs = System.currentTimeMillis()
+        )
+        _lastPipDiagnostic.value = diag
+
+        PipLaunchOutcome(
+            launched = launchRes.success,
+            taskId = taskId,
+            actualWindowingMode = mode,
+            forcedFullscreen = forcedFullscreen,
+            justEnabledFreeform = justEnabled,
+            diagnostic = diag,
+            shellResult = launchRes
+        )
     }
+
+    /**
+     * Fast corner/size adjustment for an already-open freeform task via `am task resize`.
+     */
+    suspend fun resizeActiveTask(
+        packageName: String,
+        appLabel: String,
+        activityName: String,
+        taskId: Int?,
+        corner: PipCorner,
+        sizePreset: PipSize
+    ): PipLaunchOutcome = withContext(Dispatchers.IO) {
+        val (screenW, screenH) = resolveRealDisplaySize()
+        val rect = calculateCornerBounds(screenW, screenH, corner, sizePreset)
+        val boundsStr = "${rect.left} ${rect.top} ${rect.right} ${rect.bottom}"
+
+        val resolvedTaskId = taskId ?: findTaskForPackage(packageName).first?.taskId
+        if (resolvedTaskId != null) {
+            val res = adbManager.shell("am task resize $resolvedTaskId $boundsStr")
+            if (res.success && !res.combined.contains("Error", ignoreCase = true)) {
+                val diag = PipDiagnostic(
+                    packageName = packageName,
+                    appLabel = appLabel,
+                    freeformFlag = getFreeformFlag(),
+                    taskId = resolvedTaskId,
+                    actualWindowingMode = 5,
+                    requestedBounds = boundsStr,
+                    rawOutput = "am task resize $resolvedTaskId $boundsStr (ok)",
+                    forcedFullscreen = false,
+                    timestampMs = System.currentTimeMillis()
+                )
+                _lastPipDiagnostic.value = diag
+                return@withContext PipLaunchOutcome(true, resolvedTaskId, 5, false, false, diag, res)
+            }
+        }
+        launchAppInCornerPip(packageName, appLabel, activityName, corner, sizePreset)
+    }
+
+    /**
+     * Grants PICTURE_IN_PICTURE appops and launches normally so pressing Home shrinks
+     * supported apps (SmartTube, YouTube, VLC, etc.) into native Android corner PiP.
+     */
+    suspend fun launchForNativePip(packageName: String, activityName: String = ""): ShellResult =
+        withContext(Dispatchers.IO) {
+            grantPipPermissions(packageName)
+            val component = resolveLauncherComponent(packageName, activityName)
+                ?: return@withContext ShellResult("", "No launcher activity for $packageName", -1, false)
+            adbManager.shell("am start -n $component -f 0x10000000 --windowingMode 1")
+        }
 
     suspend fun expandAppFullscreen(packageName: String, activityName: String = ""): ShellResult {
         val component = resolveLauncherComponent(packageName, activityName)
@@ -328,10 +561,7 @@ class AdbCommands(
         return adbManager.shell("am start -n $component --windowingMode 1")
     }
 
-    suspend fun sendToNativePip(): ShellResult {
-        // Pressing HOME while a PiP-capable app is foregrounded triggers onUserLeaveHint() -> native PiP
-        return adbManager.shell("input keyevent 3")
-    }
+    suspend fun sendToNativePip(): ShellResult = adbManager.shell("input keyevent 3")
 
     suspend fun setSystemBrightness(fraction0To1: Float): ShellResult {
         val value = (fraction0To1.coerceIn(0.08f, 1f) * 255f).toInt().coerceIn(20, 255)

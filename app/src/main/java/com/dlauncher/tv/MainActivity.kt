@@ -1,6 +1,7 @@
 package com.dlauncher.tv
 
 import android.app.Activity
+import android.app.ActivityOptions
 import android.appwidget.AppWidgetHost
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProviderInfo
@@ -25,15 +26,21 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -43,23 +50,28 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import androidx.core.content.FileProvider
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import com.dlauncher.tv.data.ActiveFreeformApp
 import com.dlauncher.tv.data.AppInfo
 import com.dlauncher.tv.data.LauncherMode
 import com.dlauncher.tv.data.PinnedAndroidWidget
 import com.dlauncher.tv.data.PipCorner
+import com.dlauncher.tv.data.PipDiagnostic
 import com.dlauncher.tv.data.PipSize
 import com.dlauncher.tv.data.PipState
 import com.dlauncher.tv.data.ScreenRoute
 import com.dlauncher.tv.server.CompanionEvent
 import com.dlauncher.tv.server.CompanionService
 import com.dlauncher.tv.ui.components.AndroidWidgetPickerDialog
+import com.dlauncher.tv.ui.components.DActionChip
 import com.dlauncher.tv.ui.components.FloatingPipOverlay
 import com.dlauncher.tv.ui.components.LiveScorePickerDialog
 import com.dlauncher.tv.ui.components.QrCompanionDialog
@@ -90,29 +102,25 @@ class MainActivity : ComponentActivity() {
 
     private val lastInteractionMs = mutableLongStateOf(System.currentTimeMillis())
     private val currentRoute = mutableStateOf(ScreenRoute.HOME)
+    private val dismissMenusSignal = mutableIntStateOf(0)
     private val showQrDialog = mutableStateOf(false)
     private val showControlCenter = mutableStateOf(false)
     private val showScorePicker = mutableStateOf(false)
     private val showAndroidWidgetPicker = mutableStateOf(false)
+    private val pipDiagnosticDialog = mutableStateOf<Pair<AppInfo, PipDiagnostic>?>(null)
     private val toastMessage = mutableStateOf<String?>(null)
 
-    // Primary Corner PiP: Real installed Android app via ADB freeform multi-window
     private val activeFreeformApp = mutableStateOf<ActiveFreeformApp?>(null)
-
-    // Optional secondary fallback: WebView stream player (hidden unless requested from Power Hub / QR)
     private val fallbackWebPip = mutableStateOf(PipState())
 
-    // Virtual mouse state
     private val virtualMouseActive = mutableStateOf(false)
     private val cursorX = mutableFloatStateOf(400f)
     private val cursorY = mutableFloatStateOf(300f)
     private var menuKeyDownAt = 0L
 
-    // Sleep timer state
     private val sleepTimerRemainingMin = mutableStateOf<Int?>(null)
     private var sleepTimerJob: Job? = null
 
-    // Document pickers
     private val wallpaperPicker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
         if (uri != null) importWallpaper(uri)
     }
@@ -133,7 +141,6 @@ class MainActivity : ComponentActivity() {
         if (uri != null) importBackupFromUri(uri)
     }
 
-    // Native Android AppWidget binding & configuration launchers
     private val bindWidgetLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -167,6 +174,9 @@ class MainActivity : ComponentActivity() {
         appWidgetManager = AppWidgetManager.getInstance(this)
         appWidgetHost = AppWidgetHost(this, APPWIDGET_HOST_ID)
 
+        // Register real-time package change BroadcastReceiver (install/remove/replace/disable/enable)
+        app.appRepository.registerPackageReceiver(this)
+
         val dm = resources.displayMetrics
         cursorX.floatValue = dm.widthPixels * 0.5f
         cursorY.floatValue = dm.heightPixels * 0.5f
@@ -175,7 +185,23 @@ class MainActivity : ComponentActivity() {
             runCatching { CompanionService.start(this) }
         }
 
-        // Listen for live events pushed from the Phone QR Companion Server
+        // Lifecycle-aware polling: starts on STARTED, pauses immediately on STOPPED
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                app.systemMonitor.start()
+                if (app.preferencesStore.settings.value.pinnedScorePills.isNotEmpty()) {
+                    app.liveScoreRepository.startAutoRefresh(30_000L)
+                }
+                try {
+                    // Suspend while active; cancelled automatically on ON_STOP
+                    kotlinx.coroutines.awaitCancellation()
+                } finally {
+                    app.systemMonitor.stop()
+                    app.liveScoreRepository.stopAutoRefresh()
+                }
+            }
+        }
+
         lifecycleScope.launch {
             app.companionEventBus.events.collect { event ->
                 when (event) {
@@ -195,7 +221,7 @@ class MainActivity : ComponentActivity() {
                     is CompanionEvent.ShowMessage -> showToast(event.message)
                     CompanionEvent.WallpaperUpdated -> showToast("Wallpaper updated")
                     CompanionEvent.AppsUpdated -> {
-                        lifecycleScope.launch { app.appRepository.refreshApps() }
+                        lifecycleScope.launch(Dispatchers.IO) { app.appRepository.refreshApps(pruneStale = true) }
                     }
                 }
             }
@@ -205,8 +231,8 @@ class MainActivity : ComponentActivity() {
             DLauncherTheme {
                 val scope = rememberCoroutineScope()
                 val settings by app.preferencesStore.settings.collectAsState()
-                val health by app.systemMonitor.health.collectAsState()
-                val adbState by app.adbManager.state.collectAsState()
+                val healthState = app.systemMonitor.health.collectAsState()
+                val adbStateHolder = app.adbManager.state.collectAsState()
                 val adbLastError by app.adbManager.lastError.collectAsState()
                 val adbLogs by app.adbManager.logs.collectAsState()
                 val launchableApps by app.appRepository.launchableApps.collectAsState()
@@ -214,14 +240,17 @@ class MainActivity : ComponentActivity() {
                 val liveMatches by app.liveScoreRepository.matches.collectAsState()
                 val scoresLoading by app.liveScoreRepository.isLoading.collectAsState()
                 val scoresError by app.liveScoreRepository.errorMessage.collectAsState()
+                val lastPipDiag by app.adbCommands.lastPipDiagnostic.collectAsState()
 
                 val route by currentRoute
+                val menuDismissTick by dismissMenusSignal
                 val freeformApp by activeFreeformApp
                 val webPip by fallbackWebPip
                 val qrOpen by showQrDialog
                 val ccOpen by showControlCenter
                 val scorePickerOpen by showScorePicker
                 val widgetPickerOpen by showAndroidWidgetPicker
+                val pipDiagPair by pipDiagnosticDialog
                 val toast by toastMessage
                 val mouseOn by virtualMouseActive
                 val sleepRemaining by sleepTimerRemainingMin
@@ -242,10 +271,9 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // Idle Auto-Wallpaper Return (pauses while dialogs or Control Center are open)
-                LaunchedEffect(settings.idleTimeout, route, qrOpen, ccOpen, scorePickerOpen, widgetPickerOpen) {
+                LaunchedEffect(settings.idleTimeout, route, qrOpen, ccOpen, scorePickerOpen, widgetPickerOpen, pipDiagPair) {
                     val timeoutSec = settings.idleTimeout.seconds
-                    if (timeoutSec <= 0 || route == ScreenRoute.HOME || qrOpen || ccOpen || scorePickerOpen || widgetPickerOpen) {
+                    if (timeoutSec <= 0 || route == ScreenRoute.HOME || qrOpen || ccOpen || scorePickerOpen || widgetPickerOpen || pipDiagPair != null) {
                         return@LaunchedEffect
                     }
                     while (true) {
@@ -265,10 +293,11 @@ class MainActivity : ComponentActivity() {
 
                 BackHandler(
                     enabled = route != ScreenRoute.HOME || mouseOn || webPip.expandedFullscreen ||
-                        ccOpen || scorePickerOpen || widgetPickerOpen
+                        ccOpen || scorePickerOpen || widgetPickerOpen || pipDiagPair != null
                 ) {
                     when {
                         mouseOn -> virtualMouseActive.value = false
+                        pipDiagPair != null -> pipDiagnosticDialog.value = null
                         ccOpen -> showControlCenter.value = false
                         scorePickerOpen -> showScorePicker.value = false
                         widgetPickerOpen -> showAndroidWidgetPicker.value = false
@@ -285,8 +314,8 @@ class MainActivity : ComponentActivity() {
                     AnimatedContent(
                         targetState = route,
                         transitionSpec = {
-                            (fadeIn() + scaleIn(initialScale = 0.97f) + slideInVertically { it / 28 })
-                                .togetherWith(fadeOut() + slideOutVertically { it / 28 })
+                            (fadeIn() + scaleIn(initialScale = 0.98f) + slideInVertically { it / 32 })
+                                .togetherWith(fadeOut() + slideOutVertically { it / 32 })
                         },
                         label = "screenTransition"
                     ) { screen ->
@@ -294,23 +323,22 @@ class MainActivity : ComponentActivity() {
                             ScreenRoute.HOME -> WallpaperHomeScreen(
                                 settings = settings,
                                 effectiveMode = effectiveMode,
-                                health = health,
-                                adbState = adbState,
+                                healthState = healthState,
+                                adbState = adbStateHolder,
                                 launchableApps = launchableApps,
                                 appRepository = app.appRepository,
                                 liveMatches = liveMatches,
                                 appWidgetHost = appWidgetHost,
                                 appWidgetManager = appWidgetManager,
                                 activeFreeformApp = freeformApp,
+                                dismissMenusSignal = menuDismissTick,
                                 onLaunchApp = { launchApp(it) },
                                 onToggleDockPin = { pkg ->
                                     app.preferencesStore.toggleDockPin(pkg)
                                     val nowPinned = pkg in app.preferencesStore.settings.value.pinnedDockPackages
                                     showToast(if (nowPinned) "Pinned to Dock" else "Removed from Home")
                                 },
-                                onMoveDockApp = { pkg, delta ->
-                                    app.preferencesStore.moveDockApp(pkg, delta)
-                                },
+                                onMoveDockApp = { pkg, delta -> app.preferencesStore.moveDockApp(pkg, delta) },
                                 onForceStopAndClear = { target ->
                                     scope.launch {
                                         val res = app.adbCommands.clearCache(target.packageName)
@@ -330,6 +358,7 @@ class MainActivity : ComponentActivity() {
                                 onOpenControlCenter = { showControlCenter.value = true },
                                 onOpenScorePicker = {
                                     showScorePicker.value = true
+                                    app.liveScoreRepository.startAutoRefresh(30_000L)
                                     scope.launch { app.liveScoreRepository.refreshNow() }
                                 },
                                 onCycleScoreCorner = { id -> app.preferencesStore.cycleScorePillCorner(id) },
@@ -354,11 +383,12 @@ class MainActivity : ComponentActivity() {
                                 settings = settings,
                                 apps = launchableApps,
                                 appRepository = app.appRepository,
+                                dismissMenusSignal = menuDismissTick,
                                 onBackHome = { currentRoute.value = ScreenRoute.HOME },
                                 onRefreshApps = {
-                                    scope.launch {
-                                        app.appRepository.refreshApps()
-                                        showToast("App list refreshed")
+                                    scope.launch(Dispatchers.IO) {
+                                        app.appRepository.refreshApps(pruneStale = true)
+                                        withContext(Dispatchers.Main) { showToast("App list refreshed") }
                                     }
                                 },
                                 onLaunchApp = { launchApp(it) },
@@ -385,23 +415,25 @@ class MainActivity : ComponentActivity() {
                                 onUninstallViaAdb = { target ->
                                     scope.launch {
                                         val res = app.adbCommands.uninstallPackage(target.packageName, target.label)
-                                        if (res.success) {
-                                            app.appRepository.refreshApps()
-                                            showToast("Uninstalled ${target.label}")
-                                        } else {
-                                            showToast(res.stderr.ifBlank { res.stdout })
-                                        }
+                                        showToast(
+                                            if (res.success && !res.stdout.contains("Failure", ignoreCase = true)) {
+                                                "Uninstalled ${target.label}"
+                                            } else {
+                                                res.stderr.ifBlank { res.stdout }
+                                            }
+                                        )
                                     }
                                 }
                             )
 
                             ScreenRoute.POWER_HUB -> PowerHubScreen(
                                 settings = settings,
-                                adbState = adbState,
+                                adbState = adbStateHolder.value,
                                 adbLastError = adbLastError,
                                 adbLogs = adbLogs,
                                 allApps = allInstalledApps,
                                 stockLaunchers = stockLaunchers,
+                                pipDiagnostic = lastPipDiag,
                                 sleepTimerRemainingMin = sleepRemaining,
                                 onBackHome = { currentRoute.value = ScreenRoute.HOME },
                                 onReconnectAdb = { host, port ->
@@ -433,7 +465,6 @@ class MainActivity : ComponentActivity() {
                                     scope.launch {
                                         val res = app.adbCommands.disablePackage(target.packageName, target.label)
                                         if (res.success) {
-                                            app.appRepository.refreshApps()
                                             stockLaunchers = withContext(Dispatchers.IO) {
                                                 app.adbCommands.detectStockLaunchers()
                                             }
@@ -446,18 +477,18 @@ class MainActivity : ComponentActivity() {
                                 onUninstallApp = { target ->
                                     scope.launch {
                                         val res = app.adbCommands.uninstallPackage(target.packageName, target.label)
-                                        if (res.success) {
-                                            app.appRepository.refreshApps()
-                                            showToast("Uninstalled ${target.label}")
-                                        } else {
-                                            showToast(res.stderr.ifBlank { res.stdout })
-                                        }
+                                        showToast(
+                                            if (res.success && !res.stdout.contains("Failure", ignoreCase = true)) {
+                                                "Uninstalled ${target.label}"
+                                            } else {
+                                                res.stderr.ifBlank { res.stdout }
+                                            }
+                                        )
                                     }
                                 },
                                 onRestorePackage = { pkg ->
                                     scope.launch {
                                         val res = app.adbCommands.restorePackage(pkg)
-                                        app.appRepository.refreshApps()
                                         showToast(if (res.success) "Restored $pkg" else res.stderr)
                                     }
                                 },
@@ -477,6 +508,12 @@ class MainActivity : ComponentActivity() {
                                     scope.launch {
                                         val res = app.adbCommands.unlockFreeformMultiWindow(force = true)
                                         showToast(res.stdout.ifBlank { res.stderr })
+                                    }
+                                },
+                                onProbeFreeform = {
+                                    scope.launch {
+                                        val d = app.adbCommands.probeFreeformStatus()
+                                        showToast("freeform=${d.freeformFlag} • mode=${d.actualWindowingMode ?: "?"}")
                                     }
                                 },
                                 onSetForceLandscape = { enabled ->
@@ -520,7 +557,7 @@ class MainActivity : ComponentActivity() {
 
                             ScreenRoute.SETTINGS -> SettingsScreen(
                                 settings = settings,
-                                localIp = health.localIp,
+                                localIp = healthState.value.localIp,
                                 onBackHome = { currentRoute.value = ScreenRoute.HOME },
                                 onUpdateSettings = { transform -> app.preferencesStore.update(transform) },
                                 onPickWallpaper = { wallpaperPicker.launch("image/*") },
@@ -541,7 +578,6 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
-                    // Software screen dimmer overlay (from Control Center slider)
                     if (settings.dimLevel > 0.01f) {
                         Box(
                             modifier = Modifier
@@ -551,26 +587,23 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
-                    // Optional secondary WebView Stream Fallback PiP (hidden by default)
                     FloatingPipOverlay(
                         state = webPip,
                         onUpdate = { fallbackWebPip.value = it },
                         onClose = { fallbackWebPip.value = PipState() }
                     )
 
-                    // Virtual Mouse Overlay
                     VirtualMouseOverlay(
                         enabled = mouseOn,
                         xPx = cursorX.floatValue,
                         yPx = cursorY.floatValue
                     )
 
-                    // Flagship Control Center / Quick Settings Overlay
                     if (ccOpen) {
                         QuickSettingsOverlay(
                             mode = effectiveMode,
-                            health = health,
-                            adbState = adbState,
+                            health = healthState.value,
+                            adbState = adbStateHolder.value,
                             dimLevel = settings.dimLevel,
                             hasActiveFreeform = freeformApp != null,
                             onDismiss = { showControlCenter.value = false },
@@ -602,7 +635,6 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
-                    // Live Cricket Score Picker Dialog
                     if (scorePickerOpen) {
                         LiveScorePickerDialog(
                             matches = liveMatches,
@@ -617,6 +649,7 @@ class MainActivity : ComponentActivity() {
                                     showToast("Unpinned ${match.shortName}")
                                 } else {
                                     app.preferencesStore.pinScoreMatch(match, settings.defaultPipCorner)
+                                    app.liveScoreRepository.startAutoRefresh(30_000L)
                                     showToast("Pinned ${match.shortName}")
                                 }
                             },
@@ -624,7 +657,6 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
-                    // Real Android AppWidgetHost Picker Dialog
                     if (widgetPickerOpen) {
                         AndroidWidgetPickerDialog(
                             appWidgetManager = appWidgetManager,
@@ -633,10 +665,9 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
-                    // QR Companion Dialog
                     if (qrOpen) {
                         QrCompanionDialog(
-                            localIp = health.localIp,
+                            localIp = healthState.value.localIp,
                             port = settings.companionPort,
                             serverEnabled = settings.companionServerEnabled,
                             onToggleServer = { toggleCompanionServer(it) },
@@ -644,7 +675,86 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
-                    // Floating Toast Pill
+                    // Verified Android 10 Corner PiP Diagnostics / One-Tap Reboot Dialog
+                    pipDiagPair?.let { (targetApp, diag) ->
+                        AlertDialog(
+                            onDismissRequest = { pipDiagnosticDialog.value = null },
+                            containerColor = DColors.Surface,
+                            title = {
+                                Text(
+                                    text = if (diag.justEnabledFreeform) {
+                                        "Reboot Required for Freeform"
+                                    } else {
+                                        "Corner PiP Forced Fullscreen"
+                                    },
+                                    color = DColors.Warning,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            },
+                            text = {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text(
+                                        text = if (diag.justEnabledFreeform) {
+                                            "Android 10 requires one reboot after enabling Freeform windows. Reboot now, then try Corner PiP again."
+                                        } else {
+                                            "Your TV box firmware kept ${targetApp.label} in fullscreen (mode=${diag.actualWindowingMode ?: "?"}, freeform=${diag.freeformFlag}, taskId=${diag.taskId ?: "?"}). You can check full diagnostics in Power Hub or use Native PiP instead (press Home inside SmartTube/YouTube/VLC to shrink into a corner)."
+                                        },
+                                        color = DColors.TextSecondary,
+                                        fontSize = 12.sp
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(Color(0xFF040609))
+                                            .padding(8.dp)
+                                    ) {
+                                        Text(
+                                            text = diag.rawOutput.take(340),
+                                            color = Color(0xFFCBD5E1),
+                                            fontSize = 10.sp,
+                                            fontFamily = FontFamily.Monospace
+                                        )
+                                    }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        if (diag.justEnabledFreeform) {
+                                            DActionChip(
+                                                label = "Reboot Now",
+                                                selected = true,
+                                                accentColor = DColors.Warning,
+                                                onClick = {
+                                                    pipDiagnosticDialog.value = null
+                                                    scope.launch { app.adbCommands.reboot() }
+                                                }
+                                            )
+                                        }
+                                        DActionChip(
+                                            label = "Try Native PiP",
+                                            selected = !diag.justEnabledFreeform,
+                                            onClick = {
+                                                pipDiagnosticDialog.value = null
+                                                scope.launch {
+                                                    app.adbCommands.launchForNativePip(targetApp.packageName, targetApp.activityName)
+                                                    showToast("Press HOME inside ${targetApp.label} to shrink to corner PiP")
+                                                }
+                                            }
+                                        )
+                                        DActionChip(
+                                            label = "Diagnostics",
+                                            onClick = {
+                                                pipDiagnosticDialog.value = null
+                                                currentRoute.value = ScreenRoute.POWER_HUB
+                                            }
+                                        )
+                                    }
+                                }
+                            },
+                            confirmButton = {
+                                DActionChip(label = "Close", onClick = { pipDiagnosticDialog.value = null })
+                            }
+                        )
+                    }
+
                     AnimatedVisibility(
                         visible = toast != null,
                         enter = fadeIn(),
@@ -686,23 +796,34 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        app.systemMonitor.start()
-        if (app.preferencesStore.settings.value.pinnedScorePills.isNotEmpty()) {
-            app.liveScoreRepository.startAutoRefresh(30_000L)
-        }
         resetIdle()
+        // Silent background diff (zero spinner, zero flicker) catching external package changes
+        lifecycleScope.launch(Dispatchers.IO) {
+            app.appRepository.refreshApps(pruneStale = true)
+        }
     }
 
     override fun onPause() {
-        app.systemMonitor.stop()
-        app.liveScoreRepository.stopAutoRefresh()
+        // Dismiss stale popups/context menus cleanly when leaving launcher
+        dismissMenusSignal.intValue++
+        showControlCenter.value = false
+        showQrDialog.value = false
+        showScorePicker.value = false
+        showAndroidWidgetPicker.value = false
         super.onPause()
+    }
+
+    override fun onDestroy() {
+        app.appRepository.unregisterPackageReceiver(this)
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         if (intent.action == Intent.ACTION_MAIN && intent.hasCategory(Intent.CATEGORY_HOME)) {
             currentRoute.value = ScreenRoute.HOME
+            dismissMenusSignal.intValue++
+            showControlCenter.value = false
         }
     }
 
@@ -765,7 +886,6 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        // Color key remote shortcuts
         if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
             when (event.keyCode) {
                 KeyEvent.KEYCODE_PROG_RED -> {
@@ -789,8 +909,6 @@ class MainActivity : ComponentActivity() {
 
         return super.dispatchKeyEvent(event)
     }
-
-    // --- Real Android AppWidgetHost binding flow ---
 
     private fun startBindingWidget(info: AppWidgetProviderInfo, label: String) {
         try {
@@ -857,7 +975,7 @@ class MainActivity : ComponentActivity() {
         pendingWidgetId = -1
     }
 
-    // --- Real App Corner PiP (ADB Freeform) ---
+    // --- Real App Android 10 Corner PiP (multi-step + explicit task resize + diagnostics) ---
 
     private fun launchAppInCornerPip(info: AppInfo) {
         val settings = app.preferencesStore.settings.value
@@ -865,15 +983,16 @@ class MainActivity : ComponentActivity() {
         val size = settings.defaultPipSize
         val supportsPip = app.adbCommands.appSupportsNativePip(info.packageName, info.activityName)
 
-        showToast("Opening ${info.label} in ${corner.label} PiP...")
+        showToast("Launching ${info.label} in ${corner.label} PiP...")
         lifecycleScope.launch {
-            val res = app.adbCommands.launchAppInCornerPip(
+            val outcome = app.adbCommands.launchAppInCornerPip(
                 packageName = info.packageName,
+                appLabel = info.label,
                 activityName = info.activityName,
                 corner = corner,
                 sizePreset = size
             )
-            if (res.success) {
+            if (outcome.launched) {
                 app.preferencesStore.recordAppLaunch(info.packageName)
                 activeFreeformApp.value = ActiveFreeformApp(
                     packageName = info.packageName,
@@ -881,12 +1000,18 @@ class MainActivity : ComponentActivity() {
                     activityName = info.activityName,
                     corner = corner,
                     size = size,
-                    supportsNativePip = supportsPip
+                    supportsNativePip = supportsPip,
+                    taskId = outcome.taskId,
+                    windowingMode = outcome.actualWindowingMode
                 )
-                showToast("${info.label} floating in ${corner.label}")
+                if (outcome.forcedFullscreen || outcome.justEnabledFreeform) {
+                    pipDiagnosticDialog.value = info to outcome.diagnostic
+                } else {
+                    showToast("${info.label} floating (task ${outcome.taskId ?: "?"}, mode ${outcome.actualWindowingMode ?: "?"})")
+                }
             } else {
-                showToast("Corner PiP needs Local ADB connected — opening normally")
-                launchApp(info)
+                showToast("Corner PiP needs Local ADB connected — check Power Hub")
+                pipDiagnosticDialog.value = info to outcome.diagnostic
             }
         }
     }
@@ -895,8 +1020,14 @@ class MainActivity : ComponentActivity() {
         val cur = activeFreeformApp.value ?: return
         val nextCorner = PipCorner.entries[(cur.corner.ordinal + 1) % PipCorner.entries.size]
         lifecycleScope.launch {
-            app.adbCommands.launchAppInCornerPip(cur.packageName, cur.activityName, nextCorner, cur.size)
-            activeFreeformApp.value = cur.copy(corner = nextCorner)
+            val outcome = app.adbCommands.resizeActiveTask(
+                cur.packageName, cur.label, cur.activityName, cur.taskId, nextCorner, cur.size
+            )
+            activeFreeformApp.value = cur.copy(
+                corner = nextCorner,
+                taskId = outcome.taskId ?: cur.taskId,
+                windowingMode = outcome.actualWindowingMode ?: cur.windowingMode
+            )
             showToast("Moved ${cur.label} to ${nextCorner.label}")
         }
     }
@@ -905,8 +1036,14 @@ class MainActivity : ComponentActivity() {
         val cur = activeFreeformApp.value ?: return
         val nextSize = PipSize.entries[(cur.size.ordinal + 1) % PipSize.entries.size]
         lifecycleScope.launch {
-            app.adbCommands.launchAppInCornerPip(cur.packageName, cur.activityName, cur.corner, nextSize)
-            activeFreeformApp.value = cur.copy(size = nextSize)
+            val outcome = app.adbCommands.resizeActiveTask(
+                cur.packageName, cur.label, cur.activityName, cur.taskId, cur.corner, nextSize
+            )
+            activeFreeformApp.value = cur.copy(
+                size = nextSize,
+                taskId = outcome.taskId ?: cur.taskId,
+                windowingMode = outcome.actualWindowingMode ?: cur.windowingMode
+            )
             showToast("Resized ${cur.label} to ${nextSize.label}")
         }
     }
@@ -958,8 +1095,23 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun launchApp(info: AppInfo) {
-        val ok = app.appRepository.launchApp(info.packageName)
-        if (!ok) showToast("Cannot launch ${info.label}")
+        val intent = app.appRepository.getLaunchIntent(info.packageName)
+        if (intent == null) {
+            showToast("Cannot launch ${info.label}")
+            return
+        }
+        try {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val opts = ActivityOptions.makeCustomAnimation(
+                this,
+                android.R.anim.fade_in,
+                android.R.anim.fade_out
+            )
+            startActivity(intent, opts.toBundle())
+            app.preferencesStore.recordAppLaunch(info.packageName)
+        } catch (_: Exception) {
+            showToast("Cannot launch ${info.label}")
+        }
     }
 
     private fun triggerBoost(apps: List<AppInfo>) {
@@ -1031,7 +1183,7 @@ class MainActivity : ComponentActivity() {
                 withContext(Dispatchers.Main) { showToast("Installing $name via ADB...") }
                 val res = app.adbCommands.installApk(dest)
                 if (res.success) {
-                    app.appRepository.refreshApps()
+                    app.appRepository.refreshApps(pruneStale = true)
                     withContext(Dispatchers.Main) { showToast("Installed $name!") }
                 } else {
                     withContext(Dispatchers.Main) {

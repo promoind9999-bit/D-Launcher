@@ -39,15 +39,13 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -99,13 +97,17 @@ fun FocusCard(
     val scale by animateFloatAsState(
         targetValue = if (isFocused) focusedScale else 1f,
         animationSpec = spring(
-            dampingRatio = Spring.DampingRatioMediumBouncy,
+            dampingRatio = Spring.DampingRatioNoBouncy,
             stiffness = Spring.StiffnessMediumLow
         ),
         label = "focusScale"
     )
-    val alpha by animateFloatAsState(
+    val focusAlpha by animateFloatAsState(
         targetValue = if (isFocused) 1f else unfocusedAlpha,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = Spring.StiffnessMedium
+        ),
         label = "focusAlpha"
     )
     val strokeColor by animateColorAsState(
@@ -126,7 +128,7 @@ fun FocusCard(
     }
 
     val borderBrush = if (isFocused) {
-        Brush.verticalGradient(listOf(accentColor, accentColor.copy(alpha = 0.72f)))
+        Brush.verticalGradient(listOf(accentColor, accentColor.copy(alpha = 0.80f)))
     } else if (showGlassHighlight) {
         Brush.verticalGradient(listOf(DColors.GlassBorderTop, DColors.GlassBorderBottom))
     } else {
@@ -136,14 +138,11 @@ fun FocusCard(
     Box(
         modifier = modifier
             .zIndex(if (isFocused) 3f else 0f)
-            .scale(scale)
-            .alpha(alpha)
-            .shadow(
-                elevation = if (isFocused) 20.dp else 0.dp,
-                shape = shape,
-                ambientColor = accentColor,
-                spotColor = accentColor
-            )
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+                alpha = focusAlpha
+            }
             .clip(shape)
             .background(containerColor, shape)
             .border(

@@ -61,6 +61,7 @@ import com.dlauncher.tv.data.AppInfo
 import com.dlauncher.tv.data.AppTier
 import com.dlauncher.tv.data.LauncherSettings
 import com.dlauncher.tv.data.PipCorner
+import com.dlauncher.tv.data.PipDiagnostic
 import com.dlauncher.tv.data.PipSize
 import com.dlauncher.tv.ui.components.DActionChip
 import com.dlauncher.tv.ui.components.DToggleRow
@@ -90,6 +91,7 @@ fun PowerHubScreen(
     adbLogs: List<String>,
     allApps: List<AppInfo>,
     stockLaunchers: List<AppInfo>,
+    pipDiagnostic: PipDiagnostic?,
     sleepTimerRemainingMin: Int?,
     onBackHome: () -> Unit,
     onReconnectAdb: (host: String, port: Int) -> Unit,
@@ -103,6 +105,7 @@ fun PowerHubScreen(
     onSetHomeDefault: () -> Unit,
     onSetAnimationScale: (Float) -> Unit,
     onUnlockFreeform: () -> Unit,
+    onProbeFreeform: () -> Unit,
     onSetForceLandscape: (Boolean) -> Unit,
     onSetDefaultPipCorner: (PipCorner) -> Unit,
     onSetDefaultPipSize: (PipSize) -> Unit,
@@ -209,9 +212,12 @@ fun PowerHubScreen(
 
                 PowerTab.TWEAKS -> TweaksAndMacrosTab(
                     settings = settings,
+                    pipDiagnostic = pipDiagnostic,
                     sleepTimerRemainingMin = sleepTimerRemainingMin,
                     onSetAnimationScale = onSetAnimationScale,
                     onUnlockFreeform = onUnlockFreeform,
+                    onProbeFreeform = onProbeFreeform,
+                    onReboot = onReboot,
                     onSetForceLandscape = onSetForceLandscape,
                     onSetDefaultPipCorner = onSetDefaultPipCorner,
                     onSetDefaultPipSize = onSetDefaultPipSize,
@@ -623,9 +629,12 @@ private fun RestoreTab(
 @Composable
 private fun TweaksAndMacrosTab(
     settings: LauncherSettings,
+    pipDiagnostic: PipDiagnostic?,
     sleepTimerRemainingMin: Int?,
     onSetAnimationScale: (Float) -> Unit,
     onUnlockFreeform: () -> Unit,
+    onProbeFreeform: () -> Unit,
+    onReboot: () -> Unit,
     onSetForceLandscape: (Boolean) -> Unit,
     onSetDefaultPipCorner: (PipCorner) -> Unit,
     onSetDefaultPipSize: (PipSize) -> Unit,
@@ -645,15 +654,28 @@ private fun TweaksAndMacrosTab(
         item {
             GroupedSettingsCard(
                 title = "Real App Corner PiP (ADB Freeform)",
-                subtitle = "Opens real installed apps in a corner window with 16:9 ratio"
+                subtitle = "Opens real installed apps in a corner window with 16:9 ratio & am task resize"
             ) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     DActionChip(
-                        label = "Unlock Freeform Multi-Window",
+                        label = "Unlock Freeform Flags",
                         icon = Icons.AutoMirrored.Rounded.ViewQuilt,
                         selected = true,
                         onClick = onUnlockFreeform
                     )
+                    DActionChip(
+                        label = "Check Status",
+                        icon = Icons.Rounded.Refresh,
+                        onClick = onProbeFreeform
+                    )
+                    if (pipDiagnostic?.forcedFullscreen == true) {
+                        DActionChip(
+                            label = "Reboot Now",
+                            icon = Icons.Rounded.PowerSettingsNew,
+                            accentColor = DColors.Warning,
+                            onClick = onReboot
+                        )
+                    }
                 }
                 Text("Default Corner", color = DColors.TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -674,6 +696,62 @@ private fun TweaksAndMacrosTab(
                             selected = settings.defaultPipSize == size,
                             onClick = { onSetDefaultPipSize(size) }
                         )
+                    }
+                }
+
+                // Compact live diagnostic readout
+                pipDiagnostic?.let { d ->
+                    Spacer(Modifier.height(4.dp))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xFF040609))
+                            .border(
+                                1.dp,
+                                if (d.forcedFullscreen) DColors.Warning.copy(alpha = 0.6f) else DColors.BorderStrong,
+                                RoundedCornerShape(12.dp)
+                            )
+                            .padding(10.dp)
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                StatusBadge(
+                                    text = "freeform=${d.freeformFlag}",
+                                    color = if (d.freeformFlag == "1") DColors.LiveGreen else DColors.Warning
+                                )
+                                StatusBadge(
+                                    text = "taskId=${d.taskId ?: "?"}",
+                                    color = DColors.Accent
+                                )
+                                StatusBadge(
+                                    text = "mode=${d.actualWindowingMode ?: "?"}",
+                                    color = when (d.actualWindowingMode) {
+                                        5 -> DColors.LiveGreen
+                                        1 -> DColors.Warning
+                                        else -> DColors.TextSecondary
+                                    }
+                                )
+                            }
+                            if (d.requestedBounds.isNotBlank()) {
+                                Text(
+                                    text = "Bounds: ${d.requestedBounds}",
+                                    color = DColors.TextSecondary,
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            }
+                            if (d.rawOutput.isNotBlank()) {
+                                Text(
+                                    text = d.rawOutput,
+                                    color = Color(0xFFCBD5E1),
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    maxLines = 8,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
                     }
                 }
             }

@@ -42,8 +42,6 @@ import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.MoveUp
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
-import androidx.compose.material.icons.rounded.PushPin
-import androidx.compose.material.icons.rounded.RocketLaunch
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.SportsCricket
@@ -55,6 +53,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -86,6 +86,7 @@ import com.dlauncher.tv.data.LiveCricketMatch
 import com.dlauncher.tv.data.SystemHealth
 import com.dlauncher.tv.ui.components.AndroidAppWidgetCard
 import com.dlauncher.tv.ui.components.AppContextMenuModal
+import com.dlauncher.tv.ui.components.AppIconImage
 import com.dlauncher.tv.ui.components.ContextMenuAction
 import com.dlauncher.tv.ui.components.DActionChip
 import com.dlauncher.tv.ui.components.DockAppPickerDialog
@@ -108,14 +109,15 @@ import java.util.Locale
 fun WallpaperHomeScreen(
     settings: LauncherSettings,
     effectiveMode: LauncherMode,
-    health: SystemHealth,
-    adbState: AdbState,
+    healthState: State<SystemHealth>,
+    adbState: State<AdbState>,
     launchableApps: List<AppInfo>,
     appRepository: AppRepository,
     liveMatches: List<LiveCricketMatch>,
     appWidgetHost: AppWidgetHost,
     appWidgetManager: AppWidgetManager,
     activeFreeformApp: ActiveFreeformApp?,
+    dismissMenusSignal: Int,
     onLaunchApp: (AppInfo) -> Unit,
     onToggleDockPin: (String) -> Unit,
     onMoveDockApp: (packageName: String, delta: Int) -> Unit,
@@ -143,17 +145,15 @@ fun WallpaperHomeScreen(
     onOpenQrDialog: () -> Unit
 ) {
     val scale = LocalDScale.current
-    var now by remember { mutableStateOf(Date()) }
     var shiftStep by remember { mutableIntStateOf(0) }
     var wallpaperIndex by remember { mutableIntStateOf(0) }
     var selectedDockMenuApp by remember { mutableStateOf<AppInfo?>(null) }
     var showDockAppPicker by remember { mutableStateOf(false) }
 
-    LaunchedEffect(Unit) {
-        while (true) {
-            now = Date()
-            delay(1000L)
-        }
+    // Dismiss stale popups cleanly on pause/resume
+    LaunchedEffect(dismissMenusSignal) {
+        selectedDockMenuApp = null
+        showDockAppPicker = false
     }
 
     LaunchedEffect(settings.burnInShiftEnabled) {
@@ -191,30 +191,23 @@ fun WallpaperHomeScreen(
         }
     }
 
-    val shiftOffsets = listOf(
-        IntOffset(0, 0), IntOffset(2, 0), IntOffset(2, 2), IntOffset(0, 2),
-        IntOffset(-2, 2), IntOffset(-2, 0), IntOffset(-2, -2), IntOffset(0, -2)
-    )
+    val shiftOffsets = remember {
+        listOf(
+            IntOffset(0, 0), IntOffset(2, 0), IntOffset(2, 2), IntOffset(0, 2),
+            IntOffset(-2, 2), IntOffset(-2, 0), IntOffset(-2, -2), IntOffset(0, -2)
+        )
+    }
     val animatedShift by animateIntOffsetAsState(
         targetValue = if (settings.burnInShiftEnabled) shiftOffsets[shiftStep] else IntOffset.Zero,
         label = "burnInShift"
     )
 
-    val timeFmt = remember(settings.use24HourClock) {
-        SimpleDateFormat(if (settings.use24HourClock) "HH:mm" else "h:mm", Locale.getDefault())
-    }
-    val amPmFmt = remember { SimpleDateFormat("a", Locale.getDefault()) }
-    val dateFmt = remember { SimpleDateFormat("EEE, MMM d", Locale.getDefault()) }
-
-    val hour = remember(now) {
-        Calendar.getInstance().apply { time = now }.get(Calendar.HOUR_OF_DAY)
-    }
-
-    val gradientColors = remember(effectiveMode, hour) {
+    val currentHour = remember(effectiveMode) { Calendar.getInstance().get(Calendar.HOUR_OF_DAY) }
+    val gradientColors = remember(effectiveMode, currentHour) {
         when (effectiveMode) {
             LauncherMode.GAMING -> listOf(Color(0xFF071022), Color(0xFF0E254B), Color(0xFF060911))
             LauncherMode.DAY -> listOf(Color(0xFF10203A), Color(0xFF193257), Color(0xFF0A101B))
-            LauncherMode.NIGHT -> when (hour) {
+            LauncherMode.NIGHT -> when (currentHour) {
                 in 5..11 -> listOf(Color(0xFF0B1424), Color(0xFF142A47), Color(0xFF07090D))
                 in 12..17 -> listOf(Color(0xFF0B1528), Color(0xFF132C4E), Color(0xFF07090D))
                 in 18..20 -> listOf(Color(0xFF101326), Color(0xFF1F1C3D), Color(0xFF07090D))
@@ -223,12 +216,16 @@ fun WallpaperHomeScreen(
         }
     }
 
-    val pinnedApps = remember(settings.pinnedDockPackages, launchableApps) {
-        val byPkg = launchableApps.associateBy { it.packageName }
-        settings.pinnedDockPackages.mapNotNull { byPkg[it] }
+    val pinnedApps by remember(settings.pinnedDockPackages, launchableApps) {
+        derivedStateOf {
+            val byPkg = launchableApps.associateBy { it.packageName }
+            settings.pinnedDockPackages.mapNotNull { byPkg[it] }
+        }
     }
 
-    val matchMap = remember(liveMatches) { liveMatches.associateBy { it.id } }
+    val matchMap by remember(liveMatches) {
+        derivedStateOf { liveMatches.associateBy { it.id } }
+    }
 
     Box(
         modifier = Modifier
@@ -247,24 +244,22 @@ fun WallpaperHomeScreen(
                 )
             }
     ) {
-        // Rich ambient backdrop gradient
+        // Lightweight ambient gradient backdrop (zero live GPU blur)
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Brush.linearGradient(gradientColors))
         )
-        // Soft luminous ambient glow orb in upper center
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(
                     Brush.radialGradient(
-                        colors = listOf(DColors.Accent.copy(alpha = 0.16f), Color.Transparent),
+                        colors = listOf(DColors.Accent.copy(alpha = 0.14f), Color.Transparent),
                         radius = 900f
                     )
                 )
         )
-        // Optional custom soft-blurred wallpaper
         wallBitmap?.let { bmp ->
             Image(
                 bitmap = bmp.asImageBitmap(),
@@ -272,7 +267,7 @@ fun WallpaperHomeScreen(
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
                     .fillMaxSize()
-                    .alpha(if (effectiveMode == LauncherMode.NIGHT) 0.58f else 0.78f)
+                    .alpha(if (effectiveMode == LauncherMode.NIGHT) 0.56f else 0.76f)
             )
             Box(
                 modifier = Modifier
@@ -296,136 +291,29 @@ fun WallpaperHomeScreen(
                 .offset { animatedShift },
             verticalArrangement = Arrangement.SpaceBetween
         ) {
-            // --- TOP STATUS STRIP ---
+            // --- TOP STATUS STRIP (Clock & Health isolated in leaf Composables!) ---
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // Hero Clock Pill (tap to toggle 12h/24h)
-                FocusCard(
-                    shape = RoundedCornerShape(22.dp),
-                    containerColor = DColors.SurfaceGlass.copy(alpha = 0.52f),
-                    focusedScale = 1.04f,
-                    unfocusedAlpha = 0.98f,
+                HeroClockPill(
+                    use24HourClock = settings.use24HourClock,
+                    modeLabel = effectiveMode.label,
+                    isCompact = scale.isCompact,
                     onClick = onToggleClockFormat
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.Bottom,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        Row(verticalAlignment = Alignment.Bottom) {
-                            Text(
-                                text = timeFmt.format(now),
-                                color = DColors.TextPrimary,
-                                fontSize = if (scale.isCompact) 32.sp else 46.sp,
-                                fontWeight = FontWeight.Light,
-                                letterSpacing = (-1.6).sp
-                            )
-                            if (!settings.use24HourClock) {
-                                Spacer(Modifier.width(4.dp))
-                                Text(
-                                    text = amPmFmt.format(now),
-                                    color = DColors.Accent,
-                                    fontSize = if (scale.isCompact) 12.sp else 15.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.padding(bottom = 7.dp)
-                                )
-                            }
-                        }
-                        Column(modifier = Modifier.padding(bottom = 6.dp)) {
-                            Text(
-                                text = dateFmt.format(now),
-                                color = DColors.TextPrimary,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium
-                            )
-                            Text(
-                                text = "${effectiveMode.label} Mode",
-                                color = DColors.TextSecondary,
-                                fontSize = 10.sp
-                            )
-                        }
-                    }
-                }
+                )
 
-                // Right Status Pill -> Click / OK opens Quick Settings Control Center
-                val adbColor = when (adbState) {
-                    AdbState.CONNECTED -> DColors.LiveGreen
-                    AdbState.CONNECTING, AdbState.UNAUTHORIZED -> DColors.Warning
-                    AdbState.DISCONNECTED -> DColors.Danger
-                }
-                Column(horizontalAlignment = Alignment.End) {
-                    FocusCard(
-                        shape = RoundedCornerShape(99.dp),
-                        containerColor = DColors.SurfaceGlass,
-                        focusedScale = 1.05f,
-                        unfocusedAlpha = 0.96f,
-                        onClick = onOpenControlCenter
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(if (scale.isCompact) 8.dp else 12.dp)
-                        ) {
-                            StatusItem(
-                                icon = Icons.Rounded.Memory,
-                                value = "${health.freeRamPercent}%",
-                                tint = if (health.freeRamPercent < 20) DColors.Warning else DColors.TextPrimary
-                            )
-                            if (!scale.isCompact) {
-                                StatusItem(
-                                    icon = Icons.Rounded.Speed,
-                                    value = "↓${health.downloadKbps}K",
-                                    tint = DColors.TextSecondary
-                                )
-                                StatusItem(
-                                    icon = Icons.Rounded.Wifi,
-                                    value = health.localIp,
-                                    tint = DColors.TextSecondary
-                                )
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .size(9.dp)
-                                    .clip(CircleShape)
-                                    .background(adbColor)
-                            )
-                            Icon(
-                                imageVector = Icons.Rounded.Tune,
-                                contentDescription = "Control Center",
-                                tint = Color.White,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
-                    }
-                    if (settings.storageGuardEnabled && health.isLowStorage) {
-                        Spacer(Modifier.height(6.dp))
-                        GlassPanel(
-                            cornerRadius = 99.dp,
-                            backgroundColor = DColors.Danger.copy(alpha = 0.22f),
-                            borderColor = DColors.Danger.copy(alpha = 0.55f)
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(Icons.Rounded.Warning, null, tint = DColors.Danger, modifier = Modifier.size(12.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text(
-                                    text = "Low Storage (<1 GB)",
-                                    color = DColors.Danger,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            }
-                        }
-                    }
-                }
+                LiveHealthPill(
+                    healthState = healthState,
+                    adbState = adbState,
+                    storageGuardEnabled = settings.storageGuardEnabled,
+                    isCompact = scale.isCompact,
+                    onClick = onOpenControlCenter
+                )
             }
 
-            // --- MIDDLE AMBIENT CANVAS: Google-style Live Score Pills + Real Android Widgets ---
+            // --- MIDDLE AMBIENT CANVAS ---
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -436,13 +324,11 @@ fun WallpaperHomeScreen(
                     modifier = Modifier.fillMaxSize(),
                     verticalArrangement = Arrangement.SpaceBetween
                 ) {
-                    // Subtle floating toolbar for Live Score & Real Widgets
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        // Optional Family Notice compact frosted banner
                         if (settings.showFamilyNoticePill && settings.familyNoticeText.isNotBlank()) {
                             FocusCard(
                                 shape = RoundedCornerShape(99.dp),
@@ -486,7 +372,6 @@ fun WallpaperHomeScreen(
                         }
                     }
 
-                    // Horizontal widget row displaying Real Android AppWidgets + Floating Live Score Pills
                     if (settings.pinnedScorePills.isNotEmpty() || settings.pinnedAndroidWidgets.isNotEmpty()) {
                         LazyRow(
                             modifier = Modifier
@@ -526,7 +411,6 @@ fun WallpaperHomeScreen(
                             }
                         }
                     } else {
-                        // Clean minimalist empty hint (keeps wallpaper calm & flagship!)
                         Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                             Text(
                                 text = "Swipe down or tap top-right pill for Control Center  •  Long-press any app for Corner PiP",
@@ -536,7 +420,7 @@ fun WallpaperHomeScreen(
                         }
                     }
 
-                    // Active Real App Corner PiP Quick Controls Pill (appears when an app is floating!)
+                    // Active Real App Corner PiP Quick Controls Pill
                     AnimatedVisibility(
                         visible = activeFreeformApp != null,
                         enter = fadeIn(),
@@ -604,20 +488,15 @@ fun WallpaperHomeScreen(
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)
                     ) {
                         items(pinnedApps, key = { it.packageName }) { app ->
-                            val iconBmp = remember(app.packageName) {
-                                appRepository.getSquareAppIcon(app.packageName, 128)
-                                    ?: appRepository.getAppIconBitmap(app.packageName, 128)
-                            }
                             DockSquircleIcon(
-                                label = app.label,
-                                bitmap = iconBmp,
+                                app = app,
+                                appRepository = appRepository,
                                 sizeDp = if (scale.isCompact) 50 else 58,
                                 onClick = { onLaunchApp(app) },
                                 onLongClick = { selectedDockMenuApp = app }
                             )
                         }
 
-                        // Clean "+" Add App squircle tile to pin any TV/mobile app directly to the dock
                         item(key = "dock_add_app") {
                             DockSystemIcon(
                                 label = "Add",
@@ -628,8 +507,7 @@ fun WallpaperHomeScreen(
                             )
                         }
 
-                        // Subtle divider inside floating dock
-                        item {
+                        item(key = "dock_divider") {
                             Box(
                                 modifier = Modifier
                                     .width(1.dp)
@@ -638,8 +516,7 @@ fun WallpaperHomeScreen(
                             )
                         }
 
-                        // Core System Dock Squircles
-                        item {
+                        item(key = "dock_apps") {
                             DockSystemIcon(
                                 label = "Apps",
                                 icon = Icons.Rounded.Apps,
@@ -648,7 +525,7 @@ fun WallpaperHomeScreen(
                                 onClick = onOpenApps
                             )
                         }
-                        item {
+                        item(key = "dock_power") {
                             DockSystemIcon(
                                 label = "Power Hub",
                                 icon = Icons.Rounded.Build,
@@ -657,7 +534,7 @@ fun WallpaperHomeScreen(
                                 onClick = onOpenPowerHub
                             )
                         }
-                        item {
+                        item(key = "dock_settings") {
                             DockSystemIcon(
                                 label = "Settings",
                                 icon = Icons.Rounded.Settings,
@@ -672,7 +549,6 @@ fun WallpaperHomeScreen(
         }
     }
 
-    // Fast Picker Dialog to add/remove TV & mobile apps on the Main Screen Dock
     if (showDockAppPicker) {
         DockAppPickerDialog(
             apps = launchableApps,
@@ -683,7 +559,6 @@ fun WallpaperHomeScreen(
         )
     }
 
-    // Focus-locked Dock Long-Press Context Menu (zero accidental launch)
     selectedDockMenuApp?.let { app ->
         val idx = pinnedApps.indexOfFirst { it.packageName == app.packageName }
         val actions = buildList {
@@ -751,6 +626,167 @@ fun WallpaperHomeScreen(
     }
 }
 
+/**
+ * Isolated leaf Composable owning the 1-second clock tick so ticks NEVER recompose
+ * the wallpaper, dock, widgets, or app grid.
+ */
+@Composable
+private fun HeroClockPill(
+    use24HourClock: Boolean,
+    modeLabel: String,
+    isCompact: Boolean,
+    onClick: () -> Unit
+) {
+    var now by remember { mutableStateOf(Date()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            now = Date()
+            delay(1000L)
+        }
+    }
+    val timeFmt = remember(use24HourClock) {
+        SimpleDateFormat(if (use24HourClock) "HH:mm" else "h:mm", Locale.getDefault())
+    }
+    val amPmFmt = remember { SimpleDateFormat("a", Locale.getDefault()) }
+    val dateFmt = remember { SimpleDateFormat("EEE, MMM d", Locale.getDefault()) }
+
+    FocusCard(
+        shape = RoundedCornerShape(22.dp),
+        containerColor = DColors.SurfaceGlass.copy(alpha = 0.56f),
+        focusedScale = 1.04f,
+        unfocusedAlpha = 0.98f,
+        onClick = onClick
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.Bottom,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(verticalAlignment = Alignment.Bottom) {
+                Text(
+                    text = timeFmt.format(now),
+                    color = DColors.TextPrimary,
+                    fontSize = if (isCompact) 32.sp else 46.sp,
+                    fontWeight = FontWeight.Light,
+                    letterSpacing = (-1.6).sp
+                )
+                if (!use24HourClock) {
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = amPmFmt.format(now),
+                        color = DColors.Accent,
+                        fontSize = if (isCompact) 12.sp else 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(bottom = 7.dp)
+                    )
+                }
+            }
+            Column(modifier = Modifier.padding(bottom = 6.dp)) {
+                Text(
+                    text = dateFmt.format(now),
+                    color = DColors.TextPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                Text(
+                    text = "$modeLabel Mode",
+                    color = DColors.TextSecondary,
+                    fontSize = 10.sp
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Isolated leaf Composable reading State<SystemHealth> & State<AdbState> directly
+ * so 2-second RAM/Storage/Speed ticks never trigger parent recompositions.
+ */
+@Composable
+private fun LiveHealthPill(
+    healthState: State<SystemHealth>,
+    adbState: State<AdbState>,
+    storageGuardEnabled: Boolean,
+    isCompact: Boolean,
+    onClick: () -> Unit
+) {
+    val health = healthState.value
+    val adb = adbState.value
+    val adbColor = when (adb) {
+        AdbState.CONNECTED -> DColors.LiveGreen
+        AdbState.CONNECTING, AdbState.UNAUTHORIZED -> DColors.Warning
+        AdbState.DISCONNECTED -> DColors.Danger
+    }
+
+    Column(horizontalAlignment = Alignment.End) {
+        FocusCard(
+            shape = RoundedCornerShape(99.dp),
+            containerColor = DColors.SurfaceGlass,
+            focusedScale = 1.04f,
+            unfocusedAlpha = 0.96f,
+            onClick = onClick
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(if (isCompact) 8.dp else 12.dp)
+            ) {
+                StatusItem(
+                    icon = Icons.Rounded.Memory,
+                    value = "${health.freeRamPercent}%",
+                    tint = if (health.freeRamPercent < 20) DColors.Warning else DColors.TextPrimary
+                )
+                if (!isCompact) {
+                    StatusItem(
+                        icon = Icons.Rounded.Speed,
+                        value = "↓${health.downloadKbps}K",
+                        tint = DColors.TextSecondary
+                    )
+                    StatusItem(
+                        icon = Icons.Rounded.Wifi,
+                        value = health.localIp,
+                        tint = DColors.TextSecondary
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .size(9.dp)
+                        .clip(CircleShape)
+                        .background(adbColor)
+                )
+                Icon(
+                    imageVector = Icons.Rounded.Tune,
+                    contentDescription = "Control Center",
+                    tint = Color.White,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+        if (storageGuardEnabled && health.isLowStorage) {
+            Spacer(Modifier.height(6.dp))
+            GlassPanel(
+                cornerRadius = 99.dp,
+                backgroundColor = DColors.Danger.copy(alpha = 0.22f),
+                borderColor = DColors.Danger.copy(alpha = 0.55f)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Rounded.Warning, null, tint = DColors.Danger, modifier = Modifier.size(12.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = "Low Storage (<1 GB)",
+                        color = DColors.Danger,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun StatusItem(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
@@ -772,8 +808,8 @@ private fun StatusItem(
 
 @Composable
 private fun DockSquircleIcon(
-    label: String,
-    bitmap: Bitmap?,
+    app: AppInfo,
+    appRepository: AppRepository,
     sizeDp: Int,
     onClick: () -> Unit,
     onLongClick: () -> Unit
@@ -786,31 +822,23 @@ private fun DockSquircleIcon(
             modifier = Modifier.size(sizeDp.dp),
             shape = RoundedCornerShape(percent = 26),
             containerColor = DColors.SurfaceElevated,
-            focusedScale = 1.16f,
+            focusedScale = 1.08f,
             unfocusedAlpha = 0.94f,
             showGlassHighlight = true,
             onClick = onClick,
             onLongClick = onLongClick
         ) {
-            if (bitmap != null) {
-                Image(
-                    bitmap = bitmap.asImageBitmap(),
-                    contentDescription = label,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize()
-                )
-            } else {
-                Icon(
-                    imageVector = Icons.Rounded.RocketLaunch,
-                    contentDescription = label,
-                    tint = DColors.Accent,
-                    modifier = Modifier.size((sizeDp * 0.5f).dp)
-                )
-            }
+            AppIconImage(
+                packageName = app.packageName,
+                contentDescription = app.label,
+                appRepository = appRepository,
+                square = true,
+                modifier = Modifier.fillMaxSize()
+            )
         }
         Spacer(Modifier.height(4.dp))
         Text(
-            text = label,
+            text = app.label,
             color = DColors.TextSecondary,
             fontSize = 10.sp,
             fontWeight = FontWeight.Medium,
@@ -838,7 +866,7 @@ private fun DockSystemIcon(
             containerColor = accent.copy(alpha = 0.24f),
             borderColor = accent.copy(alpha = 0.5f),
             accentColor = DColors.Accent,
-            focusedScale = 1.16f,
+            focusedScale = 1.08f,
             unfocusedAlpha = 0.95f,
             onClick = onClick
         ) {

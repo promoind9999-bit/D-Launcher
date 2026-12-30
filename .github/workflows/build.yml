@@ -13,7 +13,7 @@ on:
 
 jobs:
   build:
-    name: Build Debug & Release APKs
+    name: Build Debug & Optimized Release APKs
     runs-on: ubuntu-latest
 
     steps:
@@ -45,8 +45,7 @@ jobs:
           path: app/build/outputs/apk/debug/D-Launcher-debug.apk
           if-no-files-found: error
 
-      - name: Build Release APK (on tags)
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Build Optimized Release APK (minified & shrunk)
         env:
           KEYSTORE_PATH: ${{ secrets.KEYSTORE_PATH }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -54,14 +53,12 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: ./gradlew assembleRelease --stacktrace
 
-      - name: Rename Release APK artifact (on tags)
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Rename Release APK artifact
         run: |
           RELEASE_APK=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
           cp "$RELEASE_APK" app/build/outputs/apk/release/D-Launcher-release.apk
 
-      - name: Upload Release APK (on tags)
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Upload Release APK
         uses: actions/upload-artifact@v4
         with:
           name: D-Launcher-release.apk

@@ -1,6 +1,5 @@
 package com.dlauncher.tv.ui.screens
 
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -14,8 +13,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -27,7 +27,6 @@ import androidx.compose.material.icons.rounded.OpenInFull
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.RocketLaunch
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.Visibility
@@ -37,6 +36,8 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -46,8 +47,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -58,6 +57,7 @@ import com.dlauncher.tv.data.AppRepository
 import com.dlauncher.tv.data.AppTier
 import com.dlauncher.tv.data.LauncherSettings
 import com.dlauncher.tv.ui.components.AppContextMenuModal
+import com.dlauncher.tv.ui.components.AppIconImage
 import com.dlauncher.tv.ui.components.ContextMenuAction
 import com.dlauncher.tv.ui.components.DActionChip
 import com.dlauncher.tv.ui.components.FocusCard
@@ -77,6 +77,7 @@ fun AppsDrawerScreen(
     settings: LauncherSettings,
     apps: List<AppInfo>,
     appRepository: AppRepository,
+    dismissMenusSignal: Int,
     onBackHome: () -> Unit,
     onRefreshApps: () -> Unit,
     onLaunchApp: (AppInfo) -> Unit,
@@ -94,31 +95,43 @@ fun AppsDrawerScreen(
     var showHidden by remember { mutableStateOf(false) }
     var menuApp by remember { mutableStateOf<AppInfo?>(null) }
 
-    val filteredApps = remember(apps, settings.hiddenPackages, settings.favoritePackages, query, activeTab, showHidden) {
-        apps.filter { app ->
-            val hiddenMatch = if (showHidden) true else app.packageName !in settings.hiddenPackages
-            val qMatch = query.isBlank() ||
-                app.label.contains(query, ignoreCase = true) ||
-                app.packageName.contains(query, ignoreCase = true)
-            val tabMatch = when (activeTab) {
-                AppCategoryTab.ALL -> true
-                AppCategoryTab.FAVORITES -> app.packageName in settings.favoritePackages
-                AppCategoryTab.TV -> app.isLeanback
-                AppCategoryTab.MOBILE -> !app.isLeanback
-            }
-            hiddenMatch && qMatch && tabMatch
-        }
+    LaunchedEffect(dismissMenusSignal) {
+        menuApp = null
     }
 
-    val cols = scale.gridColumns
+    val pinnedSet by remember(settings.pinnedDockPackages) {
+        derivedStateOf { settings.pinnedDockPackages.toSet() }
+    }
+    val favSet by remember(settings.favoritePackages) {
+        derivedStateOf { settings.favoritePackages.toSet() }
+    }
+    val hiddenSet by remember(settings.hiddenPackages) {
+        derivedStateOf { settings.hiddenPackages.toSet() }
+    }
+
+    val filteredApps by remember(apps, hiddenSet, favSet, query, activeTab, showHidden) {
+        derivedStateOf {
+            apps.filter { app ->
+                val hiddenMatch = if (showHidden) true else app.packageName !in hiddenSet
+                val qMatch = query.isBlank() ||
+                    app.label.contains(query, ignoreCase = true) ||
+                    app.packageName.contains(query, ignoreCase = true)
+                val tabMatch = when (activeTab) {
+                    AppCategoryTab.ALL -> true
+                    AppCategoryTab.FAVORITES -> app.packageName in favSet
+                    AppCategoryTab.TV -> app.isLeanback
+                    AppCategoryTab.MOBILE -> !app.isLeanback
+                }
+                hiddenMatch && qMatch && tabMatch
+            }
+        }
+    }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(
-                Brush.verticalGradient(
-                    listOf(Color(0xFF0A0F1B), DColors.Background)
-                )
+                Brush.verticalGradient(listOf(Color(0xFF0A0F1B), DColors.Background))
             )
     ) {
         Column(
@@ -126,7 +139,6 @@ fun AppsDrawerScreen(
                 .fillMaxSize()
                 .overscanSafe(scale)
         ) {
-            // Top bar
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -169,7 +181,6 @@ fun AppsDrawerScreen(
 
             Spacer(Modifier.height(12.dp))
 
-            // Pill Category Tabs
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -203,59 +214,43 @@ fun AppsDrawerScreen(
 
             Spacer(Modifier.height(16.dp))
 
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                verticalArrangement = Arrangement.spacedBy(20.dp),
-                contentPadding = PaddingValues(top = 6.dp, bottom = 28.dp)
-            ) {
-                items(filteredApps.chunked(cols)) { rowApps ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(16.dp)
-                    ) {
-                        rowApps.forEach { app ->
-                            SquircleAppTile(
-                                app = app,
-                                isPinned = app.packageName in settings.pinnedDockPackages,
-                                isFav = app.packageName in settings.favoritePackages,
-                                appRepository = appRepository,
-                                iconSizeDp = if (scale.isCompact) 62 else 74,
-                                modifier = Modifier.weight(1f),
-                                onLaunch = { onLaunchApp(app) },
-                                onOpenMenu = { menuApp = app }
-                            )
-                        }
-                        repeat(cols - rowApps.size) {
-                            Spacer(modifier = Modifier.weight(1f))
-                        }
-                    }
+            if (filteredApps.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 48.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("No apps match this filter.", color = DColors.TextMuted, fontSize = 13.sp)
                 }
-
-                if (filteredApps.isEmpty()) {
-                    item {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 48.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = "No apps match this filter.",
-                                color = DColors.TextMuted,
-                                fontSize = 13.sp
-                            )
-                        }
+            } else {
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(scale.gridColumns),
+                    modifier = Modifier.fillMaxSize(),
+                    verticalArrangement = Arrangement.spacedBy(20.dp),
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    contentPadding = PaddingValues(top = 6.dp, bottom = 28.dp)
+                ) {
+                    items(filteredApps, key = { it.packageName }) { app ->
+                        SquircleAppTile(
+                            app = app,
+                            isPinned = app.packageName in pinnedSet,
+                            isFav = app.packageName in favSet,
+                            appRepository = appRepository,
+                            iconSizeDp = if (scale.isCompact) 62 else 74,
+                            onLaunch = { onLaunchApp(app) },
+                            onOpenMenu = { menuApp = app }
+                        )
                     }
                 }
             }
         }
     }
 
-    // Bulletproof focus-locked Smart Context Menu Modal
     menuApp?.let { app ->
-        val isPinned = app.packageName in settings.pinnedDockPackages
-        val isFav = app.packageName in settings.favoritePackages
-        val isHidden = app.packageName in settings.hiddenPackages
+        val isPinned = app.packageName in pinnedSet
+        val isFav = app.packageName in favSet
+        val isHidden = app.packageName in hiddenSet
 
         val actions = buildList {
             add(
@@ -275,7 +270,7 @@ fun AppsDrawerScreen(
             )
             add(
                 ContextMenuAction(
-                    label = if (isPinned) "Unpin from Dock" else "Pin to Main Dock",
+                    label = if (isPinned) "Remove from Dock" else "Pin to Main Dock",
                     icon = Icons.Rounded.PushPin,
                     onClick = { onToggleDockPin(app.packageName) }
                 )
@@ -345,17 +340,11 @@ private fun SquircleAppTile(
     isFav: Boolean,
     appRepository: AppRepository,
     iconSizeDp: Int,
-    modifier: Modifier = Modifier,
     onLaunch: () -> Unit,
     onOpenMenu: () -> Unit
 ) {
-    val iconBmp = remember(app.packageName) {
-        appRepository.getSquareAppIcon(app.packageName, 144)
-            ?: appRepository.getAppIconBitmap(app.packageName, 144)
-    }
-
     Column(
-        modifier = modifier,
+        modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Box(contentAlignment = Alignment.Center) {
@@ -363,30 +352,21 @@ private fun SquircleAppTile(
                 modifier = Modifier.size(iconSizeDp.dp),
                 shape = RoundedCornerShape(percent = 26),
                 containerColor = DColors.SurfaceElevated,
-                focusedScale = 1.12f,
+                focusedScale = 1.08f,
                 unfocusedAlpha = 0.92f,
                 showGlassHighlight = true,
                 onClick = onLaunch,
                 onLongClick = onOpenMenu
             ) {
-                if (iconBmp != null) {
-                    Image(
-                        bitmap = iconBmp.asImageBitmap(),
-                        contentDescription = app.label,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                } else {
-                    Icon(
-                        imageVector = Icons.Rounded.RocketLaunch,
-                        contentDescription = app.label,
-                        tint = DColors.Accent,
-                        modifier = Modifier.size((iconSizeDp * 0.45f).dp)
-                    )
-                }
+                AppIconImage(
+                    packageName = app.packageName,
+                    contentDescription = app.label,
+                    appRepository = appRepository,
+                    square = true,
+                    modifier = Modifier.fillMaxSize()
+                )
             }
 
-            // Tiny subtle status badges on top-right edge
             Row(
                 modifier = Modifier
                     .align(Alignment.TopEnd)

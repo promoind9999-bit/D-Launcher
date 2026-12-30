@@ -1,9 +1,13 @@
 package com.dlauncher.tv.data
 
 import android.content.Context
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
@@ -19,6 +23,7 @@ class PreferencesStore(context: Context) {
         coerceInputValues = true
     }
 
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val settingsFile = File(context.filesDir, "dlauncher_settings.json")
     private val lock = Any()
 
@@ -42,21 +47,74 @@ class PreferencesStore(context: Context) {
         }
     }
 
-    private fun persist(value: LauncherSettings) {
-        try {
-            settingsFile.parentFile?.mkdirs()
-            val temp = File(settingsFile.parentFile, "${settingsFile.name}.tmp")
-            temp.writeText(json.encodeToString(value))
-            temp.renameTo(settingsFile)
-        } catch (_: Exception) {
+    private fun persistAsync(value: LauncherSettings) {
+        ioScope.launch {
+            synchronized(lock) {
+                try {
+                    settingsFile.parentFile?.mkdirs()
+                    val temp = File(settingsFile.parentFile, "${settingsFile.name}.tmp")
+                    temp.writeText(json.encodeToString(value))
+                    temp.renameTo(settingsFile)
+                } catch (_: Exception) {
+                }
+            }
         }
     }
 
     fun update(transform: (LauncherSettings) -> LauncherSettings) {
-        synchronized(lock) {
-            val next = transform(_settings.value)
-            _settings.value = next
-            persist(next)
+        val next = synchronized(lock) {
+            val updated = transform(_settings.value)
+            if (updated == _settings.value) return
+            _settings.value = updated
+            updated
+        }
+        persistAsync(next)
+    }
+
+    fun pruneMissingPackages(validLaunchablePkgs: Set<String>) {
+        if (validLaunchablePkgs.isEmpty()) return
+        update { s ->
+            val newDock = s.pinnedDockPackages.filter { it in validLaunchablePkgs }
+            val newFavs = s.favoritePackages.filter { it in validLaunchablePkgs }
+            val newLastUsed = s.appLastUsedMs.filterKeys { it in validLaunchablePkgs }
+            val newCounts = s.appLaunchCounts.filterKeys { it in validLaunchablePkgs }
+            if (newDock.size == s.pinnedDockPackages.size &&
+                newFavs.size == s.favoritePackages.size &&
+                newLastUsed.size == s.appLastUsedMs.size &&
+                newCounts.size == s.appLaunchCounts.size
+            ) {
+                s
+            } else {
+                s.copy(
+                    pinnedDockPackages = newDock,
+                    favoritePackages = newFavs,
+                    appLastUsedMs = newLastUsed,
+                    appLaunchCounts = newCounts
+                )
+            }
+        }
+    }
+
+    fun removePackageReferences(packageName: String) {
+        update { s ->
+            val newDock = s.pinnedDockPackages.filterNot { it == packageName }
+            val newFavs = s.favoritePackages.filterNot { it == packageName }
+            val newLastUsed = s.appLastUsedMs - packageName
+            val newCounts = s.appLaunchCounts - packageName
+            if (newDock.size == s.pinnedDockPackages.size &&
+                newFavs.size == s.favoritePackages.size &&
+                newLastUsed.size == s.appLastUsedMs.size &&
+                newCounts.size == s.appLaunchCounts.size
+            ) {
+                s
+            } else {
+                s.copy(
+                    pinnedDockPackages = newDock,
+                    favoritePackages = newFavs,
+                    appLastUsedMs = newLastUsed,
+                    appLaunchCounts = newCounts
+                )
+            }
         }
     }
 
@@ -311,8 +369,8 @@ class PreferencesStore(context: Context) {
             val decoded = json.decodeFromString<LauncherSettings>(rawJson)
             synchronized(lock) {
                 _settings.value = decoded
-                persist(decoded)
             }
+            persistAsync(decoded)
             Result.success(decoded)
         } catch (e: Exception) {
             Result.failure(e)

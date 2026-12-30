@@ -23,10 +23,10 @@ class DLauncherApp : Application() {
     lateinit var adbManager: AdbManager
         private set
 
-    lateinit var adbCommands: AdbCommands
+    lateinit var appRepository: AppRepository
         private set
 
-    lateinit var appRepository: AppRepository
+    lateinit var adbCommands: AdbCommands
         private set
 
     lateinit var liveScoreRepository: LiveScoreRepository
@@ -41,14 +41,14 @@ class DLauncherApp : Application() {
         super.onCreate()
         preferencesStore = PreferencesStore(this)
         adbManager = AdbManager(this, appScope)
-        adbCommands = AdbCommands(this, adbManager, preferencesStore)
-        appRepository = AppRepository(this, preferencesStore)
+        appRepository = AppRepository(this, preferencesStore, appScope)
+        adbCommands = AdbCommands(this, adbManager, preferencesStore, appRepository)
         liveScoreRepository = LiveScoreRepository(this, appScope)
         systemMonitor = SystemMonitor(this, appScope)
 
         appScope.launch(Dispatchers.IO) {
             adbManager.startAutoReconnect()
-            appRepository.refreshApps()
+            appRepository.refreshApps(pruneStale = true)
         }
     }
 }

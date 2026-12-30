@@ -1,6 +1,5 @@
 package com.dlauncher.tv.ui.components
 
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -17,7 +16,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.PushPin
-import androidx.compose.material.icons.rounded.RocketLaunch
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
@@ -35,8 +33,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -163,10 +159,6 @@ fun DockAppPickerDialog(
                 ) {
                     items(filtered, key = { it.packageName }) { app ->
                         val isPinned = app.packageName in pinnedSet
-                        val iconBmp = remember(app.packageName) {
-                            appRepository.getSquareAppIcon(app.packageName, 84)
-                                ?: appRepository.getAppIconBitmap(app.packageName, 84)
-                        }
                         FocusCard(
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(14.dp),
@@ -186,23 +178,15 @@ fun DockAppPickerDialog(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
-                                if (iconBmp != null) {
-                                    Image(
-                                        bitmap = iconBmp.asImageBitmap(),
-                                        contentDescription = app.label,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier
-                                            .size(34.dp)
-                                            .clip(RoundedCornerShape(percent = 26))
-                                    )
-                                } else {
-                                    Icon(
-                                        imageVector = Icons.Rounded.RocketLaunch,
-                                        contentDescription = null,
-                                        tint = DColors.Accent,
-                                        modifier = Modifier.size(28.dp)
-                                    )
-                                }
+                                AppIconImage(
+                                    packageName = app.packageName,
+                                    contentDescription = app.label,
+                                    appRepository = appRepository,
+                                    square = true,
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(RoundedCornerShape(percent = 26))
+                                )
                                 Column(modifier = Modifier.weight(1f)) {
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
