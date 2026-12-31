@@ -25,6 +25,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -556,3 +558,93 @@ fun SectionHeader(
         }
     }
 }
+
+/**
+ * Dual-input Slider supporting both touch/mouse drag and TV remote D-Pad Left/Right stepping
+ * with a clear Electric Blue (#2E7DFF) glowing focus border when focused.
+ */
+@Composable
+fun DFocusableSlider(
+    label: String,
+    valueText: String,
+    value: Float,
+    valueRange: ClosedFloatingPointRange<Float>,
+    step: Float,
+    onValueChange: (Float) -> Unit,
+    modifier: Modifier = Modifier,
+    leadingIcon: ImageVector? = null,
+    accentColor: Color = DColors.Accent
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val isFocused by interactionSource.collectIsFocusedAsState()
+    val shape = RoundedCornerShape(16.dp)
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(DColors.SurfaceElevated.copy(alpha = 0.65f), shape)
+            .border(
+                width = if (isFocused) 2.dp else 1.dp,
+                color = if (isFocused) accentColor else DColors.Border,
+                shape = shape
+            )
+            .onPreviewKeyEvent { event ->
+                if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                when (event.key) {
+                    Key.DirectionLeft -> {
+                        val next = (value - step).coerceIn(valueRange.start, valueRange.endInclusive)
+                        onValueChange(next)
+                        true
+                    }
+                    Key.DirectionRight -> {
+                        val next = (value + step).coerceIn(valueRange.start, valueRange.endInclusive)
+                        onValueChange(next)
+                        true
+                    }
+                    else -> false
+                }
+            }
+            .focusable(interactionSource = interactionSource)
+            .padding(horizontal = 14.dp, vertical = 8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            if (leadingIcon != null) {
+                Icon(
+                    imageVector = leadingIcon,
+                    contentDescription = label,
+                    tint = if (isFocused) accentColor else DColors.TextSecondary,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            Text(
+                text = label,
+                color = if (isFocused) Color.White else DColors.TextSecondary,
+                fontSize = 12.sp,
+                fontWeight = if (isFocused) FontWeight.SemiBold else FontWeight.Medium
+            )
+            Slider(
+                value = value.coerceIn(valueRange.start, valueRange.endInclusive),
+                onValueChange = { onValueChange(it.coerceIn(valueRange.start, valueRange.endInclusive)) },
+                valueRange = valueRange,
+                colors = SliderDefaults.colors(
+                    thumbColor = if (isFocused) accentColor else Color.White,
+                    activeTrackColor = accentColor,
+                    inactiveTrackColor = DColors.Background
+                ),
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = valueText,
+                color = if (isFocused) accentColor else DColors.TextPrimary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
+    }
+}
+

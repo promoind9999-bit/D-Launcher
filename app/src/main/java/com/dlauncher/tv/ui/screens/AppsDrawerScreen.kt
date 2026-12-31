@@ -45,6 +45,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
@@ -64,6 +66,7 @@ import com.dlauncher.tv.ui.components.FocusCard
 import com.dlauncher.tv.ui.theme.DColors
 import com.dlauncher.tv.ui.theme.LocalDScale
 import com.dlauncher.tv.ui.theme.overscanSafe
+import kotlinx.coroutines.delay
 
 private enum class AppCategoryTab(val label: String) {
     ALL("All"),
@@ -94,6 +97,12 @@ fun AppsDrawerScreen(
     var activeTab by remember { mutableStateOf(AppCategoryTab.ALL) }
     var showHidden by remember { mutableStateOf(false) }
     var menuApp by remember { mutableStateOf<AppInfo?>(null) }
+    val firstFocus = remember { FocusRequester() }
+
+    LaunchedEffect(Unit) {
+        delay(80L)
+        runCatching { firstFocus.requestFocus() }
+    }
 
     LaunchedEffect(dismissMenusSignal) {
         menuApp = null
@@ -144,7 +153,12 @@ fun AppsDrawerScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                DActionChip(label = "Home", icon = Icons.AutoMirrored.Rounded.ArrowBack, onClick = onBackHome)
+                DActionChip(
+                    label = "Home",
+                    icon = Icons.AutoMirrored.Rounded.ArrowBack,
+                    modifier = Modifier.focusRequester(firstFocus),
+                    onClick = onBackHome
+                )
                 Text(
                     text = "Apps",
                     color = DColors.TextPrimary,

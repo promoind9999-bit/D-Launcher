@@ -23,12 +23,15 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -39,6 +42,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.dlauncher.tv.data.LiveCricketMatch
 import com.dlauncher.tv.data.LiveScoreRepository
 import com.dlauncher.tv.ui.theme.DColors
+import kotlinx.coroutines.delay
 
 @Composable
 fun LiveScorePickerDialog(
@@ -51,6 +55,11 @@ fun LiveScorePickerDialog(
     onDismiss: () -> Unit
 ) {
     var query by remember { mutableStateOf("") }
+    val initialFocus = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        delay(60L)
+        runCatching { initialFocus.requestFocus() }
+    }
 
     val filtered = remember(matches, query) {
         if (query.isBlank()) matches
@@ -103,6 +112,7 @@ fun LiveScorePickerDialog(
                     DActionChip(
                         label = if (isLoading) "Loading..." else "Refresh",
                         icon = Icons.Rounded.Refresh,
+                        modifier = Modifier.focusRequester(initialFocus),
                         onClick = onRefresh
                     )
                 }

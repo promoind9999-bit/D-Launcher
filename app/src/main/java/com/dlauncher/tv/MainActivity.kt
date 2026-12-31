@@ -68,6 +68,8 @@ import com.dlauncher.tv.data.PipDiagnostic
 import com.dlauncher.tv.data.PipSize
 import com.dlauncher.tv.data.PipState
 import com.dlauncher.tv.data.ScreenRoute
+import com.dlauncher.tv.data.SlideshowIntervalOption
+import com.dlauncher.tv.data.WallpaperOrderMode
 import com.dlauncher.tv.server.CompanionEvent
 import com.dlauncher.tv.server.CompanionService
 import com.dlauncher.tv.ui.components.AndroidWidgetPickerDialog
@@ -77,18 +79,21 @@ import com.dlauncher.tv.ui.components.LiveScorePickerDialog
 import com.dlauncher.tv.ui.components.QrCompanionDialog
 import com.dlauncher.tv.ui.components.QuickSettingsOverlay
 import com.dlauncher.tv.ui.components.VirtualMouseOverlay
+import com.dlauncher.tv.ui.components.WallpaperGalleryDialog
 import com.dlauncher.tv.ui.screens.AppsDrawerScreen
 import com.dlauncher.tv.ui.screens.PowerHubScreen
 import com.dlauncher.tv.ui.screens.SettingsScreen
 import com.dlauncher.tv.ui.screens.WallpaperHomeScreen
 import com.dlauncher.tv.ui.theme.DColors
 import com.dlauncher.tv.ui.theme.DLauncherTheme
+import com.dlauncher.tv.util.openSystemSettings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import kotlin.random.Random
 
 class MainActivity : ComponentActivity() {
 
@@ -107,8 +112,15 @@ class MainActivity : ComponentActivity() {
     private val showControlCenter = mutableStateOf(false)
     private val showScorePicker = mutableStateOf(false)
     private val showAndroidWidgetPicker = mutableStateOf(false)
+    private val showWallpaperGallery = mutableStateOf(false)
     private val pipDiagnosticDialog = mutableStateOf<Pair<AppInfo, PipDiagnostic>?>(null)
     private val toastMessage = mutableStateOf<String?>(null)
+
+    // Web folder wallpaper scanning & slideshow state
+    private val webScanStatus = mutableStateOf<String?>(null)
+    private val isScanningWebFolder = mutableStateOf(false)
+    private val wallpaperIndex = mutableIntStateOf(0)
+    private val nextPreloadIndex = mutableIntStateOf(1)
 
     private val activeFreeformApp = mutableStateOf<ActiveFreeformApp?>(null)
     private val fallbackWebPip = mutableStateOf(PipState())
@@ -185,17 +197,30 @@ class MainActivity : ComponentActivity() {
             runCatching { CompanionService.start(this) }
         }
 
-        // Lifecycle-aware polling: starts on STARTED, pauses immediately on STOPPED
+        // Lifecycle-aware polling & wallpaper slideshow: starts on STARTED, pauses immediately on STOPPED
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 app.systemMonitor.start()
                 if (app.preferencesStore.settings.value.pinnedScorePills.isNotEmpty()) {
                     app.liveScoreRepository.startAutoRefresh(30_000L)
                 }
+                val slideshowJob = launch {
+                    while (true) {
+                        val s = app.preferencesStore.settings.value
+                        val intervalSec = s.wallpaperSlideshowInterval.seconds
+                        val poolSize = s.wallpaperPaths.size + s.webWallpaperUrls.size
+                        if (intervalSec > 0 && poolSize > 1) {
+                            delay(intervalSec * 1000L)
+                            advanceWallpaper()
+                        } else {
+                            delay(2000L)
+                        }
+                    }
+                }
                 try {
-                    // Suspend while active; cancelled automatically on ON_STOP
                     kotlinx.coroutines.awaitCancellation()
                 } finally {
+                    slideshowJob.cancel()
                     app.systemMonitor.stop()
                     app.liveScoreRepository.stopAutoRefresh()
                 }
@@ -250,10 +275,37 @@ class MainActivity : ComponentActivity() {
                 val ccOpen by showControlCenter
                 val scorePickerOpen by showScorePicker
                 val widgetPickerOpen by showAndroidWidgetPicker
+                val galleryOpen by showWallpaperGallery
                 val pipDiagPair by pipDiagnosticDialog
                 val toast by toastMessage
                 val mouseOn by virtualMouseActive
                 val sleepRemaining by sleepTimerRemainingMin
+                val scanStatus by webScanStatus
+                val scanningWeb by isScanningWebFolder
+                val curWallIdx by wallpaperIndex
+                val preloadIdx by nextPreloadIndex
+
+                val allWallpaperSources = remember(settings.wallpaperPaths, settings.webWallpaperUrls) {
+                    (settings.wallpaperPaths + settings.webWallpaperUrls).distinct()
+                }
+                val activeWallpaperSource = remember(
+                    settings.activeWallpaperPath,
+                    allWallpaperSources,
+                    settings.wallpaperSlideshowInterval,
+                    curWallIdx
+                ) {
+                    when {
+                        settings.wallpaperSlideshowInterval != SlideshowIntervalOption.OFF && allWallpaperSources.isNotEmpty() ->
+                            allWallpaperSources[curWallIdx % allWallpaperSources.size]
+                        !settings.activeWallpaperPath.isNullOrBlank() -> settings.activeWallpaperPath
+                        else -> null
+                    }
+                }
+                val nextWallpaperPreloadSource = remember(allWallpaperSources, preloadIdx, settings.wallpaperSlideshowInterval) {
+                    if (allWallpaperSources.size > 1 && settings.wallpaperSlideshowInterval != SlideshowIntervalOption.OFF) {
+                        allWallpaperSources[preloadIdx % allWallpaperSources.size]
+                    } else null
+                }
 
                 var stockLaunchers by remember { mutableStateOf<List<AppInfo>>(emptyList()) }
                 LaunchedEffect(route) {
@@ -271,9 +323,9 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                LaunchedEffect(settings.idleTimeout, route, qrOpen, ccOpen, scorePickerOpen, widgetPickerOpen, pipDiagPair) {
+                LaunchedEffect(settings.idleTimeout, route, qrOpen, ccOpen, scorePickerOpen, widgetPickerOpen, galleryOpen, pipDiagPair) {
                     val timeoutSec = settings.idleTimeout.seconds
-                    if (timeoutSec <= 0 || route == ScreenRoute.HOME || qrOpen || ccOpen || scorePickerOpen || widgetPickerOpen || pipDiagPair != null) {
+                    if (timeoutSec <= 0 || route == ScreenRoute.HOME || qrOpen || ccOpen || scorePickerOpen || widgetPickerOpen || galleryOpen || pipDiagPair != null) {
                         return@LaunchedEffect
                     }
                     while (true) {
@@ -293,11 +345,12 @@ class MainActivity : ComponentActivity() {
 
                 BackHandler(
                     enabled = route != ScreenRoute.HOME || mouseOn || webPip.expandedFullscreen ||
-                        ccOpen || scorePickerOpen || widgetPickerOpen || pipDiagPair != null
+                        ccOpen || scorePickerOpen || widgetPickerOpen || galleryOpen || pipDiagPair != null
                 ) {
                     when {
                         mouseOn -> virtualMouseActive.value = false
                         pipDiagPair != null -> pipDiagnosticDialog.value = null
+                        galleryOpen -> showWallpaperGallery.value = false
                         ccOpen -> showControlCenter.value = false
                         scorePickerOpen -> showScorePicker.value = false
                         widgetPickerOpen -> showAndroidWidgetPicker.value = false
@@ -327,6 +380,9 @@ class MainActivity : ComponentActivity() {
                                 adbState = adbStateHolder,
                                 launchableApps = launchableApps,
                                 appRepository = app.appRepository,
+                                webWallpaperRepository = app.webWallpaperRepository,
+                                activeWallpaperSource = activeWallpaperSource,
+                                nextWallpaperPreloadSource = nextWallpaperPreloadSource,
                                 liveMatches = liveMatches,
                                 appWidgetHost = appWidgetHost,
                                 appWidgetManager = appWidgetManager,
@@ -376,6 +432,11 @@ class MainActivity : ComponentActivity() {
                                 onOpenApps = { currentRoute.value = ScreenRoute.APPS },
                                 onOpenPowerHub = { currentRoute.value = ScreenRoute.POWER_HUB },
                                 onOpenSettings = { currentRoute.value = ScreenRoute.SETTINGS },
+                                onOpenSystemSettings = {
+                                    if (!openSystemSettings(this@MainActivity)) {
+                                        showToast("Could not open System Settings")
+                                    }
+                                },
                                 onOpenQrDialog = { showQrDialog.value = true }
                             )
 
@@ -558,9 +619,20 @@ class MainActivity : ComponentActivity() {
                             ScreenRoute.SETTINGS -> SettingsScreen(
                                 settings = settings,
                                 localIp = healthState.value.localIp,
+                                webScanStatus = scanStatus,
+                                isScanningWebFolder = scanningWeb,
+                                dismissMenusSignal = menuDismissTick,
                                 onBackHome = { currentRoute.value = ScreenRoute.HOME },
+                                onOpenSystemSettings = {
+                                    if (!openSystemSettings(this@MainActivity)) {
+                                        showToast("Could not open System Settings")
+                                    }
+                                },
                                 onUpdateSettings = { transform -> app.preferencesStore.update(transform) },
                                 onPickWallpaper = { wallpaperPicker.launch("image/*") },
+                                onOpenWallpaperGallery = { showWallpaperGallery.value = true },
+                                onFetchWebFolder = { rawUrl -> fetchWebWallpaperFolder(rawUrl) },
+                                onNextWallpaper = { advanceWallpaper(manual = true) },
                                 onRemoveWallpaper = { path ->
                                     app.preferencesStore.removeWallpaper(path)
                                     showToast("Wallpaper removed")
@@ -606,6 +678,7 @@ class MainActivity : ComponentActivity() {
                             adbState = adbStateHolder.value,
                             dimLevel = settings.dimLevel,
                             hasActiveFreeform = freeformApp != null,
+                            canAdvanceWallpaper = allWallpaperSources.size > 1,
                             onDismiss = { showControlCenter.value = false },
                             onDimChange = { dim ->
                                 app.preferencesStore.update { it.copy(dimLevel = dim) }
@@ -618,6 +691,7 @@ class MainActivity : ComponentActivity() {
                                 app.preferencesStore.update { it.copy(launcherMode = next) }
                                 showToast("${next.label} Mode")
                             },
+                            onNextWallpaper = { advanceWallpaper(manual = true) },
                             onOpenPipPicker = {
                                 currentRoute.value = ScreenRoute.APPS
                                 showToast("Long-press any app -> Open in Corner PiP")
@@ -630,8 +704,28 @@ class MainActivity : ComponentActivity() {
                             onOpenQr = { showQrDialog.value = true },
                             onOpenPowerHub = { currentRoute.value = ScreenRoute.POWER_HUB },
                             onOpenSettings = { currentRoute.value = ScreenRoute.SETTINGS },
+                            onOpenSystemSettings = {
+                                if (!openSystemSettings(this@MainActivity)) {
+                                    showToast("Could not open System Settings")
+                                }
+                            },
                             onSleep = { scope.launch { app.adbCommands.sleepScreen() } },
                             onReboot = { scope.launch { app.adbCommands.reboot() } }
+                        )
+                    }
+
+                    if (galleryOpen) {
+                        WallpaperGalleryDialog(
+                            sources = allWallpaperSources,
+                            activeSource = activeWallpaperSource,
+                            webWallpaperRepository = app.webWallpaperRepository,
+                            onApplyWallpaper = { src ->
+                                val idx = allWallpaperSources.indexOf(src)
+                                if (idx >= 0) wallpaperIndex.intValue = idx
+                                app.preferencesStore.update { it.copy(activeWallpaperPath = src) }
+                                showToast("Wallpaper applied")
+                            },
+                            onDismiss = { showWallpaperGallery.value = false }
                         )
                     }
 
@@ -810,6 +904,7 @@ class MainActivity : ComponentActivity() {
         showQrDialog.value = false
         showScorePicker.value = false
         showAndroidWidgetPicker.value = false
+        showWallpaperGallery.value = false
         super.onPause()
     }
 
@@ -1244,6 +1339,76 @@ class MainActivity : ComponentActivity() {
             }
         } catch (_: Exception) {
             null
+        }
+    }
+
+    private fun fetchWebWallpaperFolder(rawUrl: String) {
+        if (isScanningWebFolder.value) return
+        isScanningWebFolder.value = true
+        webScanStatus.value = "Scanning web folder..."
+        lifecycleScope.launch {
+            val result = app.webWallpaperRepository.scanFolder(rawUrl)
+            isScanningWebFolder.value = false
+            webScanStatus.value = result.statusMessage
+            if (result.success && result.imageUrls.isNotEmpty()) {
+                app.preferencesStore.update { s ->
+                    val defaultInterval = if (s.wallpaperSlideshowInterval == SlideshowIntervalOption.OFF && result.imageUrls.size > 1) {
+                        SlideshowIntervalOption.MIN_1
+                    } else s.wallpaperSlideshowInterval
+                    s.copy(
+                        webWallpaperFolderUrl = result.normalizedUrl,
+                        webWallpaperUrls = result.imageUrls,
+                        activeWallpaperPath = result.imageUrls.first(),
+                        wallpaperSlideshowInterval = defaultInterval,
+                        slideshowEnabled = defaultInterval != SlideshowIntervalOption.OFF,
+                        slideshowIntervalSeconds = defaultInterval.seconds
+                    )
+                }
+                val poolSize = app.preferencesStore.settings.value.wallpaperPaths.size + result.imageUrls.size
+                val startIdx = app.preferencesStore.settings.value.wallpaperPaths.size
+                wallpaperIndex.intValue = if (poolSize > 0) startIdx % poolSize else 0
+                nextPreloadIndex.intValue = if (poolSize > 1) (wallpaperIndex.intValue + 1) % poolSize else 0
+                showToast(result.statusMessage)
+            } else {
+                showToast(result.statusMessage)
+            }
+        }
+    }
+
+    private fun advanceWallpaper(manual: Boolean = false) {
+        val s = app.preferencesStore.settings.value
+        val pool = (s.wallpaperPaths + s.webWallpaperUrls).distinct()
+        if (pool.isEmpty()) {
+            if (manual) showToast("No wallpapers added yet")
+            return
+        }
+        if (pool.size == 1) {
+            app.preferencesStore.update { it.copy(activeWallpaperPath = pool.first()) }
+            if (manual) showToast("Only 1 wallpaper available")
+            return
+        }
+        val current = wallpaperIndex.intValue % pool.size
+        val next = when (s.wallpaperOrderMode) {
+            WallpaperOrderMode.SEQUENTIAL -> (current + 1) % pool.size
+            WallpaperOrderMode.SHUFFLE -> {
+                var candidate = Random.nextInt(pool.size)
+                if (candidate == current) candidate = (candidate + 1) % pool.size
+                candidate
+            }
+        }
+        val afterNext = when (s.wallpaperOrderMode) {
+            WallpaperOrderMode.SEQUENTIAL -> (next + 1) % pool.size
+            WallpaperOrderMode.SHUFFLE -> {
+                var c = Random.nextInt(pool.size)
+                if (c == next) c = (c + 1) % pool.size
+                c
+            }
+        }
+        wallpaperIndex.intValue = next
+        nextPreloadIndex.intValue = afterNext
+        app.preferencesStore.update { it.copy(activeWallpaperPath = pool[next]) }
+        if (manual) {
+            showToast("Wallpaper ${next + 1} / ${pool.size}")
         }
     }
 

@@ -6,6 +6,7 @@ import com.dlauncher.tv.adb.AdbManager
 import com.dlauncher.tv.data.AppRepository
 import com.dlauncher.tv.data.LiveScoreRepository
 import com.dlauncher.tv.data.PreferencesStore
+import com.dlauncher.tv.data.WebWallpaperRepository
 import com.dlauncher.tv.server.CompanionEventBus
 import com.dlauncher.tv.util.SystemMonitor
 import kotlinx.coroutines.CoroutineScope
@@ -32,6 +33,9 @@ class DLauncherApp : Application() {
     lateinit var liveScoreRepository: LiveScoreRepository
         private set
 
+    lateinit var webWallpaperRepository: WebWallpaperRepository
+        private set
+
     lateinit var systemMonitor: SystemMonitor
         private set
 
@@ -44,6 +48,7 @@ class DLauncherApp : Application() {
         appRepository = AppRepository(this, preferencesStore, appScope)
         adbCommands = AdbCommands(this, adbManager, preferencesStore, appRepository)
         liveScoreRepository = LiveScoreRepository(this, appScope)
+        webWallpaperRepository = WebWallpaperRepository(this)
         systemMonitor = SystemMonitor(this, appScope)
 
         appScope.launch(Dispatchers.IO) {

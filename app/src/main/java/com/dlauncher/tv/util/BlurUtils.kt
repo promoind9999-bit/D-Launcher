@@ -5,28 +5,90 @@ import android.graphics.BitmapFactory
 import java.io.File
 
 /**
- * Lightweight downsampled wallpaper loader with optional fast box-blur fallback
- * that runs crisply on Android 10 TV boxes (1GB-4GB RAM) without RenderScript overhead.
+ * High-quality ARGB_8888 wallpaper decoder matching real screen dimensions so 1080p/4K
+ * photos stay razor-sharp without wasting RAM on Android 10 TV boxes.
+ * Optional blur path is kept strictly opt-in (default OFF).
  */
 object BlurUtils {
-    fun loadAmbientWallpaper(path: String, blur: Boolean = true, maxSide: Int = 960): Bitmap? {
+    fun loadAmbientWallpaper(
+        path: String,
+        blur: Boolean = false,
+        targetWidth: Int = 1920,
+        targetHeight: Int = 1080
+    ): Bitmap? {
         val file = File(path)
-        if (!file.exists()) return null
+        if (!file.exists() || file.length() == 0L) return null
         return try {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(path, bounds)
-            val targetMax = if (blur) 360 else maxSide
+            val srcW = bounds.outWidth
+            val srcH = bounds.outHeight
+            if (srcW <= 0 || srcH <= 0) return null
+
+            val reqW = if (blur) 480 else targetWidth.coerceAtLeast(1280)
+            val reqH = if (blur) 270 else targetHeight.coerceAtLeast(720)
+
+            // Choose largest power-of-2 sample that keeps decoded size >= screen resolution
             var sample = 1
-            while (bounds.outWidth / sample > targetMax || bounds.outHeight / sample > targetMax) {
+            while ((srcW / (sample * 2)) >= reqW && (srcH / (sample * 2)) >= reqH) {
+                sample *= 2
+            }
+
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+                inDither = false
+                inScaled = false
+            }
+            val raw = BitmapFactory.decodeFile(path, opts) ?: return null
+            if (!blur) {
+                // Only scale down if source is vastly larger than screen (e.g., 6K/8K photo on 1080p TV)
+                val maxAllowedW = (reqW * 1.25f).toInt()
+                val maxAllowedH = (reqH * 1.25f).toInt()
+                return if (raw.width > maxAllowedW || raw.height > maxAllowedH) {
+                    val ratio = maxOf(
+                        reqW.toFloat() / raw.width.toFloat(),
+                        reqH.toFloat() / raw.height.toFloat()
+                    ).coerceAtMost(1f)
+                    val outW = (raw.width * ratio).toInt().coerceAtLeast(1)
+                    val outH = (raw.height * ratio).toInt().coerceAtLeast(1)
+                    val scaled = Bitmap.createScaledBitmap(raw, outW, outH, true)
+                    if (scaled != raw) raw.recycle()
+                    scaled
+                } else {
+                    raw
+                }
+            }
+            fastBoxBlur(raw, radius = 8)
+        } catch (_: OutOfMemoryError) {
+            // Safe OOM fallback at half resolution still in ARGB_8888
+            runCatching {
+                val opts = BitmapFactory.Options().apply {
+                    inSampleSize = 2
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                }
+                BitmapFactory.decodeFile(path, opts)
+            }.getOrNull()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun decodeThumbnail(path: String, targetW: Int = 360, targetH: Int = 202): Bitmap? {
+        val file = File(path)
+        if (!file.exists() || file.length() == 0L) return null
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(path, bounds)
+            var sample = 1
+            while ((bounds.outWidth / (sample * 2)) >= targetW && (bounds.outHeight / (sample * 2)) >= targetH) {
                 sample *= 2
             }
             val opts = BitmapFactory.Options().apply {
                 inSampleSize = sample
                 inPreferredConfig = Bitmap.Config.ARGB_8888
             }
-            val raw = BitmapFactory.decodeFile(path, opts) ?: return null
-            if (!blur) return raw
-            fastBoxBlur(raw, radius = 8)
+            BitmapFactory.decodeFile(path, opts)
         } catch (_: Exception) {
             null
         }
@@ -40,9 +102,7 @@ object BlurUtils {
         src.getPixels(pixels, 0, w, 0, 0, w, h)
         val tmp = IntArray(w * h)
 
-        // Two-pass separable box blur for smooth silky ambient backdrop
         repeat(2) {
-            // Horizontal pass
             for (y in 0 until h) {
                 val rowOff = y * w
                 var rSum = 0; var gSum = 0; var bSum = 0
@@ -74,7 +134,6 @@ object BlurUtils {
                     }
                 }
             }
-            // Vertical pass
             for (x in 0 until w) {
                 var rSum = 0; var gSum = 0; var bSum = 0
                 var count = 0

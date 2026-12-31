@@ -21,11 +21,11 @@ import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.SettingsApplications
+import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SportsCricket
 import androidx.compose.material.icons.rounded.Widgets
 import androidx.compose.material3.Icon
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -49,7 +49,11 @@ import com.dlauncher.tv.ui.theme.DColors
 import kotlinx.coroutines.delay
 
 /**
- * Flagship phone/tablet-grade frosted Quick Settings / Control Center overlay.
+ * Flagship frosted Quick Settings / Control Center overlay with 100% TV Remote (D-Pad) support:
+ * - D-Pad Left/Right adjusts the Brightness/Dim slider
+ * - Direct System Settings shortcut
+ * - Quick Next Wallpaper button
+ * - Initial focus automatically lands on Boost RAM
  */
 @Composable
 fun QuickSettingsOverlay(
@@ -58,22 +62,25 @@ fun QuickSettingsOverlay(
     adbState: AdbState,
     dimLevel: Float,
     hasActiveFreeform: Boolean,
+    canAdvanceWallpaper: Boolean,
     onDismiss: () -> Unit,
     onDimChange: (Float) -> Unit,
     onBoostRam: () -> Unit,
     onCycleMode: () -> Unit,
+    onNextWallpaper: () -> Unit,
     onOpenPipPicker: () -> Unit,
     onAddLiveScore: () -> Unit,
     onAddAndroidWidget: () -> Unit,
     onOpenQr: () -> Unit,
     onOpenPowerHub: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenSystemSettings: () -> Unit,
     onSleep: () -> Unit,
     onReboot: () -> Unit
 ) {
     val firstFocus = remember { FocusRequester() }
     LaunchedEffect(Unit) {
-        delay(50L)
+        delay(60L)
         runCatching { firstFocus.requestFocus() }
     }
 
@@ -88,7 +95,7 @@ fun QuickSettingsOverlay(
             contentAlignment = Alignment.TopEnd
         ) {
             GlassPanel(
-                modifier = Modifier.width(460.dp),
+                modifier = Modifier.width(490.dp),
                 cornerRadius = 26.dp,
                 backgroundColor = Color(0xEB121826),
                 borderColor = DColors.GlassBorderTop
@@ -99,7 +106,6 @@ fun QuickSettingsOverlay(
                         .padding(18.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    // Header
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -128,40 +134,19 @@ fun QuickSettingsOverlay(
                         )
                     }
 
-                    // Dim / Brightness slider
-                    GlassPanel(
-                        cornerRadius = 16.dp,
-                        backgroundColor = DColors.SurfaceElevated.copy(alpha = 0.65f)
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Icon(Icons.Rounded.Brightness6, null, tint = DColors.Warning, modifier = Modifier.size(18.dp))
-                            Text(
-                                text = "Dim",
-                                color = DColors.TextSecondary,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium
-                            )
-                            Slider(
-                                value = 1f - dimLevel.coerceIn(0f, 0.72f),
-                                onValueChange = { onDimChange((1f - it).coerceIn(0f, 0.72f)) },
-                                valueRange = 0.28f..1f,
-                                colors = SliderDefaults.colors(
-                                    thumbColor = Color.White,
-                                    activeTrackColor = DColors.Accent,
-                                    inactiveTrackColor = DColors.Background
-                                ),
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                    }
+                    // D-Pad Left/Right adjustable Dim/Brightness slider
+                    val brightness = (1f - dimLevel.coerceIn(0f, 0.72f))
+                    DFocusableSlider(
+                        label = "Brightness",
+                        valueText = "${(brightness * 100).toInt()}%",
+                        value = brightness,
+                        valueRange = 0.28f..1f,
+                        step = 0.08f,
+                        leadingIcon = Icons.Rounded.Brightness6,
+                        onValueChange = { onDimChange((1f - it).coerceIn(0f, 0.72f)) }
+                    )
 
-                    // Quick Tiles 2 rows x 4 cols
+                    // Row 1
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         QuickTile(
                             label = "Boost RAM",
@@ -196,6 +181,7 @@ fun QuickSettingsOverlay(
                         )
                     }
 
+                    // Row 2
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         QuickTile(
                             label = "Add Widget",
@@ -219,11 +205,32 @@ fun QuickSettingsOverlay(
                             onClick = { onDismiss(); onOpenPowerHub() }
                         )
                         QuickTile(
-                            label = "Settings",
-                            icon = Icons.Rounded.Settings,
+                            label = "Next Photo",
+                            icon = Icons.Rounded.SkipNext,
                             active = false,
+                            accent = if (canAdvanceWallpaper) DColors.Accent else DColors.TextMuted,
+                            modifier = Modifier.weight(1f),
+                            onClick = onNextWallpaper
+                        )
+                    }
+
+                    // Settings Shortcut Row (Launcher Settings + Android System Settings)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        DActionChip(
+                            label = "Launcher Settings",
+                            icon = Icons.Rounded.Settings,
                             modifier = Modifier.weight(1f),
                             onClick = { onDismiss(); onOpenSettings() }
+                        )
+                        DActionChip(
+                            label = "System Settings",
+                            icon = Icons.Rounded.SettingsApplications,
+                            selected = true,
+                            modifier = Modifier.weight(1f),
+                            onClick = { onDismiss(); onOpenSystemSettings() }
                         )
                     }
 
@@ -268,7 +275,7 @@ private fun QuickTile(
     onClick: () -> Unit
 ) {
     FocusCard(
-        modifier = modifier.height(74.dp),
+        modifier = modifier.height(72.dp),
         shape = RoundedCornerShape(18.dp),
         containerColor = if (active) accent.copy(alpha = 0.28f) else DColors.SurfaceElevated.copy(alpha = 0.72f),
         borderColor = if (active) accent.copy(alpha = 0.65f) else DColors.Border,
@@ -286,7 +293,7 @@ private fun QuickTile(
                 imageVector = icon,
                 contentDescription = label,
                 tint = if (active || isFocused) Color.White else DColors.TextSecondary,
-                modifier = Modifier.size(22.dp)
+                modifier = Modifier.size(21.dp)
             )
             Spacer(Modifier.height(5.dp))
             Text(

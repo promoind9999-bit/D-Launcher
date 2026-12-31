@@ -27,10 +27,13 @@ import androidx.compose.material.icons.rounded.Widgets
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
@@ -44,6 +47,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.core.graphics.drawable.toBitmap
 import com.dlauncher.tv.data.PinnedAndroidWidget
 import com.dlauncher.tv.ui.theme.DColors
+import kotlinx.coroutines.delay
 
 /**
  * Renders a real Android AppWidgetHostView inside a rounded frosted glass card with
@@ -209,6 +213,11 @@ fun AndroidWidgetPickerDialog(
                 .sortedWith(compareBy({ it.appName.lowercase() }, { it.widgetLabel.lowercase() }))
         }.getOrDefault(emptyList())
     }
+    val initialFocus = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        delay(60L)
+        runCatching { initialFocus.requestFocus() }
+    }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -243,7 +252,11 @@ fun AndroidWidgetPickerDialog(
                             fontWeight = FontWeight.SemiBold
                         )
                     }
-                    DActionChip(label = "Close", onClick = onDismiss)
+                    DActionChip(
+                        label = "Close",
+                        modifier = Modifier.focusRequester(initialFocus),
+                        onClick = onDismiss
+                    )
                 }
 
                 if (options.isEmpty()) {

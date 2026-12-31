@@ -20,10 +20,13 @@ import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.text.font.FontFamily
@@ -33,6 +36,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.dlauncher.tv.ui.theme.DColors
 import com.dlauncher.tv.util.QrCodeGenerator
+import kotlinx.coroutines.delay
 
 @Composable
 fun QrCompanionDialog(
@@ -45,6 +49,11 @@ fun QrCompanionDialog(
     val url = if (localIp == "Offline") "No Wi-Fi / LAN" else "http://$localIp:$port"
     val qrBitmap = remember(url, serverEnabled) {
         if (localIp != "Offline" && serverEnabled) QrCodeGenerator.generate(url, 380) else null
+    }
+    val initialFocus = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        delay(60L)
+        runCatching { initialFocus.requestFocus() }
     }
 
     Dialog(onDismissRequest = onDismiss) {
@@ -147,6 +156,7 @@ fun QrCompanionDialog(
                     DActionChip(
                         label = if (serverEnabled) "Stop Server" else "Start Server",
                         selected = serverEnabled,
+                        modifier = Modifier.focusRequester(initialFocus),
                         onClick = { onToggleServer(!serverEnabled) }
                     )
                     DActionChip(

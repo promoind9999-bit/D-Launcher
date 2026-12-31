@@ -164,6 +164,25 @@ data class PipDiagnostic(
     val timestampMs: Long = 0L
 )
 
+@Serializable
+enum class SlideshowIntervalOption(val label: String, val seconds: Int) {
+    SEC_15("15s", 15),
+    SEC_30("30s", 30),
+    MIN_1("1m", 60),
+    MIN_2("2m", 120),
+    MIN_5("5m", 300),
+    MIN_10("10m", 600),
+    MIN_30("30m", 1800),
+    HOUR_1("1h", 3600),
+    OFF("Off", 0)
+}
+
+@Serializable
+enum class WallpaperOrderMode(val label: String) {
+    SEQUENTIAL("Sequential"),
+    SHUFFLE("Shuffle")
+}
+
 @Immutable
 @Serializable
 data class LauncherSettings(
@@ -180,8 +199,13 @@ data class LauncherSettings(
     val appLaunchCounts: Map<String, Int> = emptyMap(),
     val wallpaperPaths: List<String> = emptyList(),
     val activeWallpaperPath: String? = null,
+    val webWallpaperFolderUrl: String = "",
+    val webWallpaperUrls: List<String> = emptyList(),
+    val wallpaperSlideshowInterval: SlideshowIntervalOption = SlideshowIntervalOption.OFF,
+    val wallpaperOrderMode: WallpaperOrderMode = WallpaperOrderMode.SEQUENTIAL,
+    val wallpaperDimPercent: Int = 0, // 0% to 60%, default 0% for exact vivid photo quality
     val slideshowEnabled: Boolean = false,
-    val slideshowIntervalSeconds: Int = 45,
+    val slideshowIntervalSeconds: Int = 60,
     val burnInShiftEnabled: Boolean = true,
     val familyNoticeText: String = "Welcome home! Scan the QR code to send messages, links, or APKs to your TV.",
     val showFamilyNoticePill: Boolean = false,
@@ -203,7 +227,7 @@ data class LauncherSettings(
     val dimLevel: Float = 0f,
     val defaultPipCorner: PipCorner = PipCorner.BOTTOM_RIGHT,
     val defaultPipSize: PipSize = PipSize.MEDIUM,
-    val blurWallpaper: Boolean = true
+    val blurWallpaper: Boolean = false // Crisp original photo by default
 )
 
 fun defaultWidgets(): List<WebWidgetConfig> = listOf(

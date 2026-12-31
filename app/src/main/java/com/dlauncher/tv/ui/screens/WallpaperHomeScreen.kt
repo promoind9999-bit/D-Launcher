@@ -4,7 +4,9 @@ import android.appwidget.AppWidgetHost
 import android.appwidget.AppWidgetManager
 import android.graphics.Bitmap
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.animateIntOffsetAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Image
@@ -16,6 +18,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -43,6 +46,7 @@ import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.MoveUp
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.SettingsApplications
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.SportsCricket
 import androidx.compose.material.icons.rounded.Tune
@@ -62,13 +66,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -84,6 +89,7 @@ import com.dlauncher.tv.data.LauncherMode
 import com.dlauncher.tv.data.LauncherSettings
 import com.dlauncher.tv.data.LiveCricketMatch
 import com.dlauncher.tv.data.SystemHealth
+import com.dlauncher.tv.data.WebWallpaperRepository
 import com.dlauncher.tv.ui.components.AndroidAppWidgetCard
 import com.dlauncher.tv.ui.components.AppContextMenuModal
 import com.dlauncher.tv.ui.components.AppIconImage
@@ -96,7 +102,6 @@ import com.dlauncher.tv.ui.components.LiveScorePill
 import com.dlauncher.tv.ui.theme.DColors
 import com.dlauncher.tv.ui.theme.LocalDScale
 import com.dlauncher.tv.ui.theme.overscanSafe
-import com.dlauncher.tv.util.BlurUtils
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -113,6 +118,9 @@ fun WallpaperHomeScreen(
     adbState: State<AdbState>,
     launchableApps: List<AppInfo>,
     appRepository: AppRepository,
+    webWallpaperRepository: WebWallpaperRepository,
+    activeWallpaperSource: String?,
+    nextWallpaperPreloadSource: String?,
     liveMatches: List<LiveCricketMatch>,
     appWidgetHost: AppWidgetHost,
     appWidgetManager: AppWidgetManager,
@@ -142,15 +150,19 @@ fun WallpaperHomeScreen(
     onOpenApps: () -> Unit,
     onOpenPowerHub: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenSystemSettings: () -> Unit,
     onOpenQrDialog: () -> Unit
 ) {
     val scale = LocalDScale.current
+    val config = LocalConfiguration.current
+    val density = LocalDensity.current
+    val screenW = with(density) { config.screenWidthDp.dp.roundToPx() }.coerceAtLeast(1280)
+    val screenH = with(density) { config.screenHeightDp.dp.roundToPx() }.coerceAtLeast(720)
+
     var shiftStep by remember { mutableIntStateOf(0) }
-    var wallpaperIndex by remember { mutableIntStateOf(0) }
     var selectedDockMenuApp by remember { mutableStateOf<AppInfo?>(null) }
     var showDockAppPicker by remember { mutableStateOf(false) }
 
-    // Dismiss stale popups cleanly on pause/resume
     LaunchedEffect(dismissMenusSignal) {
         selectedDockMenuApp = null
         showDockAppPicker = false
@@ -167,27 +179,39 @@ fun WallpaperHomeScreen(
         }
     }
 
-    LaunchedEffect(settings.slideshowEnabled, settings.wallpaperPaths, settings.slideshowIntervalSeconds) {
-        if (settings.slideshowEnabled && settings.wallpaperPaths.size > 1) {
-            while (true) {
-                delay(settings.slideshowIntervalSeconds.coerceAtLeast(15) * 1000L)
-                wallpaperIndex = (wallpaperIndex + 1) % settings.wallpaperPaths.size
-            }
+    // Crisp full-quality ARGB_8888 wallpaper loading with smooth Crossfade & zero black flash
+    var displayedWallpaper by remember { mutableStateOf<Pair<String, Bitmap>?>(null) }
+    var preloadedBitmap by remember { mutableStateOf<Pair<String, Bitmap>?>(null) }
+
+    LaunchedEffect(activeWallpaperSource, settings.blurWallpaper, screenW, screenH) {
+        val src = activeWallpaperSource
+        if (src == null) {
+            displayedWallpaper = null
+            return@LaunchedEffect
+        }
+        // Instant swap if we already preloaded this exact source
+        val pre = preloadedBitmap
+        if (pre != null && pre.first == src) {
+            displayedWallpaper = pre
+            return@LaunchedEffect
+        }
+        val loaded = withContext(Dispatchers.IO) {
+            webWallpaperRepository.loadCrispWallpaper(src, screenW, screenH, blur = settings.blurWallpaper)
+        }
+        if (loaded != null) {
+            displayedWallpaper = src to loaded
         }
     }
 
-    val activeWallPath = remember(settings.activeWallpaperPath, settings.wallpaperPaths, settings.slideshowEnabled, wallpaperIndex) {
-        when {
-            settings.slideshowEnabled && settings.wallpaperPaths.isNotEmpty() ->
-                settings.wallpaperPaths[wallpaperIndex % settings.wallpaperPaths.size]
-            else -> settings.activeWallpaperPath
+    // Preload next wallpaper off the main thread for instant 800ms Crossfade switching
+    LaunchedEffect(nextWallpaperPreloadSource, settings.blurWallpaper, screenW, screenH) {
+        val next = nextWallpaperPreloadSource ?: return@LaunchedEffect
+        if (next == activeWallpaperSource) return@LaunchedEffect
+        val loaded = withContext(Dispatchers.IO) {
+            webWallpaperRepository.loadCrispWallpaper(next, screenW, screenH, blur = settings.blurWallpaper)
         }
-    }
-
-    var wallBitmap by remember { mutableStateOf<Bitmap?>(null) }
-    LaunchedEffect(activeWallPath, settings.blurWallpaper) {
-        wallBitmap = withContext(Dispatchers.IO) {
-            activeWallPath?.let { BlurUtils.loadAmbientWallpaper(it, blur = settings.blurWallpaper) }
+        if (loaded != null) {
+            preloadedBitmap = next to loaded
         }
     }
 
@@ -244,41 +268,59 @@ fun WallpaperHomeScreen(
                 )
             }
     ) {
-        // Lightweight ambient gradient backdrop (zero live GPU blur)
+        // Fallback ambient gradient backdrop when no wallpaper is active
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Brush.linearGradient(gradientColors))
         )
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(
-                    Brush.radialGradient(
-                        colors = listOf(DColors.Accent.copy(alpha = 0.14f), Color.Transparent),
-                        radius = 900f
-                    )
+
+        // Crystal-clear 100% OPAQUE (alpha = 1.0f) ARGB_8888 Wallpaper with smooth 800ms Crossfade
+        Crossfade(
+            targetState = displayedWallpaper,
+            animationSpec = tween(durationMillis = 800),
+            label = "wallpaperCrossfade"
+        ) { entry ->
+            if (entry != null) {
+                Image(
+                    bitmap = entry.second.asImageBitmap(),
+                    contentDescription = "Wallpaper",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
                 )
-        )
-        wallBitmap?.let { bmp ->
-            Image(
-                bitmap = bmp.asImageBitmap(),
-                contentDescription = "Wallpaper",
-                contentScale = ContentScale.Crop,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .alpha(if (effectiveMode == LauncherMode.NIGHT) 0.56f else 0.76f)
-            )
+            }
+        }
+
+        // Optional user-configurable Wallpaper Dim (0% - 60%, default 0% = original vivid contrast!)
+        if (settings.wallpaperDimPercent > 0 && displayedWallpaper != null) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
+                    .background(Color.Black.copy(alpha = (settings.wallpaperDimPercent.coerceIn(0, 60) / 100f)))
+            )
+        }
+
+        // Localized subtle edge gradients ONLY behind top clock pill & bottom dock (center stays 100% vivid!)
+        if (displayedWallpaper != null) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .fillMaxHeight(0.18f)
                     .background(
                         Brush.verticalGradient(
-                            listOf(
-                                Color(0x8807090D),
-                                Color(0x3307090D),
-                                Color(0xCC07090D)
-                            )
+                            colors = listOf(Color(0x52000000), Color.Transparent)
+                        )
+                    )
+            )
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .fillMaxHeight(0.22f)
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(Color.Transparent, Color(0x6B000000))
                         )
                     )
             )
@@ -291,7 +333,7 @@ fun WallpaperHomeScreen(
                 .offset { animatedShift },
             verticalArrangement = Arrangement.SpaceBetween
         ) {
-            // --- TOP STATUS STRIP (Clock & Health isolated in leaf Composables!) ---
+            // --- TOP STATUS STRIP ---
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -410,7 +452,7 @@ fun WallpaperHomeScreen(
                                 )
                             }
                         }
-                    } else {
+                    } else if (displayedWallpaper == null) {
                         Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                             Text(
                                 text = "Swipe down or tap top-right pill for Control Center  •  Long-press any app for Corner PiP",
@@ -418,9 +460,10 @@ fun WallpaperHomeScreen(
                                 fontSize = 11.sp
                             )
                         }
+                    } else {
+                        Spacer(Modifier.height(1.dp))
                     }
 
-                    // Active Real App Corner PiP Quick Controls Pill
                     AnimatedVisibility(
                         visible = activeFreeformApp != null,
                         enter = fadeIn(),
@@ -483,7 +526,7 @@ fun WallpaperHomeScreen(
                     modifier = Modifier.padding(horizontal = 6.dp)
                 ) {
                     LazyRow(
-                        horizontalArrangement = Arrangement.spacedBy(if (scale.isCompact) 10.dp else 14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(if (scale.isCompact) 10.dp else 13.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)
                     ) {
@@ -491,7 +534,7 @@ fun WallpaperHomeScreen(
                             DockSquircleIcon(
                                 app = app,
                                 appRepository = appRepository,
-                                sizeDp = if (scale.isCompact) 50 else 58,
+                                sizeDp = if (scale.isCompact) 48 else 56,
                                 onClick = { onLaunchApp(app) },
                                 onLongClick = { selectedDockMenuApp = app }
                             )
@@ -501,7 +544,7 @@ fun WallpaperHomeScreen(
                             DockSystemIcon(
                                 label = "Add",
                                 icon = Icons.Rounded.Add,
-                                sizeDp = if (scale.isCompact) 50 else 58,
+                                sizeDp = if (scale.isCompact) 48 else 56,
                                 accent = DColors.Accent,
                                 onClick = { showDockAppPicker = true }
                             )
@@ -511,7 +554,7 @@ fun WallpaperHomeScreen(
                             Box(
                                 modifier = Modifier
                                     .width(1.dp)
-                                    .height(38.dp)
+                                    .height(36.dp)
                                     .background(Color.White.copy(alpha = 0.16f))
                             )
                         }
@@ -520,7 +563,7 @@ fun WallpaperHomeScreen(
                             DockSystemIcon(
                                 label = "Apps",
                                 icon = Icons.Rounded.Apps,
-                                sizeDp = if (scale.isCompact) 50 else 58,
+                                sizeDp = if (scale.isCompact) 48 else 56,
                                 accent = DColors.Accent,
                                 onClick = onOpenApps
                             )
@@ -529,7 +572,7 @@ fun WallpaperHomeScreen(
                             DockSystemIcon(
                                 label = "Power Hub",
                                 icon = Icons.Rounded.Build,
-                                sizeDp = if (scale.isCompact) 50 else 58,
+                                sizeDp = if (scale.isCompact) 48 else 56,
                                 accent = Color(0xFF0EA5E9),
                                 onClick = onOpenPowerHub
                             )
@@ -538,9 +581,18 @@ fun WallpaperHomeScreen(
                             DockSystemIcon(
                                 label = "Settings",
                                 icon = Icons.Rounded.Settings,
-                                sizeDp = if (scale.isCompact) 50 else 58,
+                                sizeDp = if (scale.isCompact) 48 else 56,
                                 accent = Color(0xFF64748B),
                                 onClick = onOpenSettings
+                            )
+                        }
+                        item(key = "dock_system_settings") {
+                            DockSystemIcon(
+                                label = "System",
+                                icon = Icons.Rounded.SettingsApplications,
+                                sizeDp = if (scale.isCompact) 48 else 56,
+                                accent = Color(0xFF475569),
+                                onClick = onOpenSystemSettings
                             )
                         }
                     }
@@ -626,10 +678,6 @@ fun WallpaperHomeScreen(
     }
 }
 
-/**
- * Isolated leaf Composable owning the 1-second clock tick so ticks NEVER recompose
- * the wallpaper, dock, widgets, or app grid.
- */
 @Composable
 private fun HeroClockPill(
     use24HourClock: Boolean,
@@ -698,10 +746,6 @@ private fun HeroClockPill(
     }
 }
 
-/**
- * Isolated leaf Composable reading State<SystemHealth> & State<AdbState> directly
- * so 2-second RAM/Storage/Speed ticks never trigger parent recompositions.
- */
 @Composable
 private fun LiveHealthPill(
     healthState: State<SystemHealth>,
